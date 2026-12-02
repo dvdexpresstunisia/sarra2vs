@@ -1,0 +1,1752 @@
+diff -ruN a/desktop/eyes-badge-preload.js b/desktop/eyes-badge-preload.js
+--- a/desktop/eyes-badge-preload.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/eyes-badge-preload.js	2026-12-02 03:02:49.528624075 +0000
+@@ -0,0 +1,11 @@
++'use strict';
++
++const { contextBridge, ipcRenderer } = require('electron');
++
++contextBridge.exposeInMainWorld('eyesBadge', {
++  stop: () => ipcRenderer.send('eyes-badge:stop'),
++  onTick: (callback) => {
++    if (typeof callback !== 'function') return;
++    ipcRenderer.on('eyes-badge:tick', (_event, payload) => callback({ remainingMs: Number(payload && payload.remainingMs) || 0 }));
++  }
++});
+diff -ruN a/desktop/eyes-badge.html b/desktop/eyes-badge.html
+--- a/desktop/eyes-badge.html	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/eyes-badge.html	2026-12-02 03:02:49.529813168 +0000
+@@ -0,0 +1,40 @@
++<!doctype html>
++<html lang="fr">
++<head>
++<meta charset="utf-8">
++<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
++<title>Sarra voit votre écran</title>
++<style>
++  html, body { margin: 0; height: 100%; overflow: hidden; background: #8b1a2b; color: #fff;
++    font: 600 13px/1 "Segoe UI", system-ui, sans-serif; user-select: none; }
++  .pill { display: flex; align-items: center; gap: 10px; height: 100%; padding: 0 10px 0 14px; box-sizing: border-box; }
++  .dot { width: 10px; height: 10px; border-radius: 50%; background: #fff; animation: pulse 1.4s ease-in-out infinite; flex: none; }
++  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
++  #label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
++  #time { font-variant-numeric: tabular-nums; opacity: .9; }
++  button { font: inherit; color: #8b1a2b; background: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
++  button:hover { background: #ffe3e8; }
++  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
++</style>
++</head>
++<body>
++<div class="pill" role="status">
++  <span class="dot" aria-hidden="true"></span>
++  <span id="label">Sarra voit votre écran</span>
++  <span id="time">--:--</span>
++  <button id="stop" type="button">Arrêter</button>
++</div>
++<script>
++  (function () {
++    var time = document.getElementById('time');
++    function format(ms) {
++      var total = Math.max(0, Math.ceil(ms / 1000));
++      var m = Math.floor(total / 60), s = total % 60;
++      return m + ':' + (s < 10 ? '0' : '') + s;
++    }
++    document.getElementById('stop').addEventListener('click', function () { window.eyesBadge && window.eyesBadge.stop(); });
++    if (window.eyesBadge) window.eyesBadge.onTick(function (p) { time.textContent = format(p.remainingMs); });
++  })();
++</script>
++</body>
++</html>
+diff -ruN a/desktop/eyes-badge.js b/desktop/eyes-badge.js
+--- a/desktop/eyes-badge.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/eyes-badge.js	2026-12-02 03:02:49.527353591 +0000
+@@ -0,0 +1,94 @@
++'use strict';
++
++/**
++ * eyes-badge.js — la pastille visible pendant un partage d'écran (processus principal).
++ *
++ * Petite fenêtre toujours au premier plan, en haut de l'écran principal : « Sarra voit votre écran », le temps
++ * restant et un bouton « Arrêter ». Le partage ne démarre que si la pastille s'affiche, et s'arrête dès qu'elle
++ * disparaît (voir lib/eyes/share-controller.js).
++ *
++ * La fenêtre est opaque et s'affiche tout de suite : elle est visible même avant que sa page soit chargée.
++ */
++
++const path = require('path');
++const { BrowserWindow, screen, ipcMain } = require('electron');
++
++const WIDTH = 330;
++const HEIGHT = 44;
++
++function createEyesBadge({ onStopClick = () => {}, onClosed = () => {}, logger = console } = {}) {
++  let win = null;
++
++  const alive = () => Boolean(win) && !win.isDestroyed();
++
++  ipcMain.on('eyes-badge:stop', (event) => {
++    // Seule la pastille elle-même peut demander l'arrêt par ce canal.
++    if (alive() && event.sender === win.webContents) onStopClick();
++  });
++
++  function show({ endsAt } = {}) {
++    try {
++      if (alive()) win.destroy();
++      const { workArea } = screen.getPrimaryDisplay();
++      const badge = new BrowserWindow({
++        width: WIDTH,
++        height: HEIGHT,
++        x: Math.round(workArea.x + (workArea.width - WIDTH) / 2),
++        y: workArea.y + 8,
++        show: false,
++        frame: false,
++        resizable: false,
++        movable: false,
++        minimizable: false,
++        maximizable: false,
++        fullscreenable: false,
++        skipTaskbar: true,
++        alwaysOnTop: true,
++        hasShadow: true,
++        backgroundColor: '#8b1a2b',
++        title: 'Sarra voit votre écran',
++        webPreferences: {
++          preload: path.join(__dirname, 'eyes-badge-preload.js'),
++          contextIsolation: true,
++          nodeIntegration: false,
++          sandbox: true,
++          spellcheck: false,
++          devTools: false
++        }
++      });
++      win = badge;
++      badge.setAlwaysOnTop(true, 'screen-saver');
++      badge.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
++      badge.webContents.on('will-navigate', (ev) => ev.preventDefault());
++      badge.on('closed', () => {
++        if (win === badge) win = null;
++        onClosed();
++      });
++      badge.loadFile(path.join(__dirname, 'eyes-badge.html')).then(() => {
++        if (alive() && win === badge) badge.webContents.send('eyes-badge:tick', { remainingMs: Math.max(0, (endsAt || 0) - Date.now()) });
++      }).catch((err) => logger.error(`[eyes-badge] chargement impossible : ${err && err.message}`));
++      badge.showInactive();
++      return true;
++    } catch (err) {
++      logger.error(`[eyes-badge] affichage impossible : ${err && err.message}`);
++      return false;
++    }
++  }
++
++  function update({ remainingMs } = {}) {
++    if (alive() && !win.webContents.isDestroyed()) win.webContents.send('eyes-badge:tick', { remainingMs });
++  }
++
++  function hide() {
++    if (alive()) win.destroy();
++    win = null;
++  }
++
++  function isVisible() {
++    return alive() && win.isVisible();
++  }
++
++  return { show, update, hide, isVisible };
++}
++
++module.exports = { createEyesBadge };
+diff -ruN a/desktop/lib/broker/index.js b/desktop/lib/broker/index.js
+--- a/desktop/lib/broker/index.js	2026-12-02 02:57:56.481203003 +0000
++++ b/desktop/lib/broker/index.js	2026-12-02 03:01:39.405904372 +0000
+@@ -8,6 +8,7 @@
+ const { createBroker } = require('./broker');
+ const { createJournal } = require('./journal');
+ const { createDefaultTools } = require('./tools');
++const { toGeminiParameters } = require('./schema');
+ 
+ function createBrokerRuntime({
+   journalFile = null,
+@@ -19,12 +20,22 @@
+   gemini,
+   shell,
+   getState,
++  eyes,
+   logger = console
+ } = {}) {
+   const journal = createJournal({ file: journalFile, logger });
+-  const tools = createDefaultTools({ typeText, screenVision, gemini, shell, getState });
++  const tools = createDefaultTools({ typeText, screenVision, gemini, shell, getState, eyes });
+   const broker = createBroker({ tools, journal, requestApproval, onNotify, onTaskDone, logger });
+   return { broker, journal };
+ }
+ 
+-module.exports = { createBrokerRuntime };
++/** Déclaration d'une fonction pour l'API Live. Sans argument : pas de `parameters` (un objet vide est refusé par l'API). */
++function toGeminiDeclaration(def) {
++  const declaration = { name: def.name, description: def.description };
++  if (def.parameters && Object.keys(def.parameters.properties || {}).length) {
++    declaration.parameters = toGeminiParameters(def.parameters);
++  }
++  return declaration;
++}
++
++module.exports = { createBrokerRuntime, toGeminiDeclaration };
+diff -ruN a/desktop/lib/broker/tools.js b/desktop/lib/broker/tools.js
+--- a/desktop/lib/broker/tools.js	2026-12-02 02:57:56.481385001 +0000
++++ b/desktop/lib/broker/tools.js	2026-12-02 03:06:46.616836954 +0000
+@@ -4,15 +4,21 @@
+  * tools.js — outils branchés sur le broker à l'étape 1 du cahier V2.2.
+  *
+  *   type_text   niveau 2  saisie dans le champ actif, jamais d'Entrée
+- *   see_screen  niveau 2  capture + analyse de l'écran (passera au niveau 1, armée par l'utilisateur,
+- *                         avec le module « yeux » de l'étape suivante)
+- *   open_url    niveau 1  ouvre une adresse http(s) ; domaine affiché ; pas exposé au modèle pour l'instant
++ *   see_screen         niveau 2  un coup d'œil : capture + analyse de l'écran, un clic à chaque fois
++ *   share_screen       niveau 2  partage limité de l'écran avec la session vocale (durée fixée, pastille) ;
++ *                                jamais proposé au modèle : seul l'utilisateur le déclenche (voix, menu, raccourci)
++ *   stop_screen_share  niveau 1  arrête le partage (sans risque, le modèle peut le demander)
++ *   open_url           niveau 1  ouvre une adresse http(s) ; domaine affiché ; pas exposé au modèle pour l'instant
+  *
+  * Les dépendances (Electron, Gemini, saisie clavier) sont injectées : rien ici n'importe Electron.
+  */
+ 
+ const MAX_TYPE_CHARS = 5000;
+ const MAX_URL_CHARS = 2048;
++const { detectTextMode } = require('../eyes/intents');
++const SHARE_MIN_SECONDS = 10;
++const SHARE_MAX_SECONDS = 120;
++const SHARE_DEFAULT_SECONDS = 60;
+ const DEFAULT_SETTLE_MS = 250;
+ 
+ const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text);
+@@ -55,7 +61,7 @@
+ 
+ /* --------------------------------- outils -------------------------------- */
+ 
+-function createDefaultTools({ typeText, screenVision, gemini, shell, getState, sleep, settleMs = DEFAULT_SETTLE_MS } = {}) {
++function createDefaultTools({ typeText, screenVision, gemini, shell, getState, eyes, sleep, settleMs = DEFAULT_SETTLE_MS } = {}) {
+   const wait = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+ 
+   const typeTextTool = {
+@@ -110,17 +116,21 @@
+     approvalTitle: "Laisser Sarra regarder l'écran ?",
+     confirmLabel: 'Regarder',
+     approvalNote: "Une image de l'écran sera envoyée à Gemini pour être analysée. Elle n'est pas enregistrée.",
++    precheck: () => (eyes && eyes.isSharing()
++      ? "le partage d'écran est déjà actif : tu reçois l'écran en direct, regarde le flux vidéo"
++      : null),
+     describe: (args) => ({
+       summary: args.question ? `capture, question de ${args.question.length} caractères` : 'capture sans question',
+       preview: args.question ? `Question : « ${clip(args.question, 160)} »` : "Décrire ce qui est affiché à l'écran."
+     }),
+     async run(args, ctx) {
++      const readText = detectTextMode(args.question); // « lis », « texte », « code » : capture plus fine
+       const res = await screenVision.analyzeCurrentScreen({
+         state: getState(),
+         prompt: args.question || "Décris brièvement ce qui est affiché à l'écran.",
+         gemini,
+-        maxWidth: 1280,
+-        quality: 75
++        maxWidth: readText ? 1600 : 1280,
++        quality: readText ? 90 : 75
+       });
+       if (ctx.signal.aborted) return { ok: false, error: 'Arrêt demandé.' };
+       return res;
+@@ -128,6 +138,54 @@
+     modelResult: (result) => ({ text: result && result.text })
+   };
+ 
++  const shareScreenTool = {
++    name: 'share_screen',
++    level: 2,
++    exposeToModel: false,
++    description: "Partage l'écran avec Sarra pendant une durée limitée (images envoyées à Gemini, pastille visible).",
++    parameters: {
++      type: 'object',
++      properties: {
++        seconds: {
++          type: 'integer',
++          minimum: SHARE_MIN_SECONDS,
++          maximum: SHARE_MAX_SECONDS,
++          description: 'Durée du partage en secondes.'
++        }
++      }
++    },
++    approvalTitle: "Partager l'écran avec Sarra ?",
++    confirmLabel: 'Partager',
++    approvalNote:
++      "Pendant la durée choisie, une image de l'écran est envoyée à Gemini environ toutes les 2 secondes, seulement quand l'écran change. " +
++      "Une pastille reste visible ; cliquer sur « Arrêter » ou presser Ctrl+Maj+X coupe tout. Aucune image n'est enregistrée.",
++    precheck: () => (eyes && eyes.isSharing() ? 'un partage est déjà en cours' : null),
++    describe: (args) => {
++      const seconds = args.seconds || SHARE_DEFAULT_SECONDS;
++      return { summary: `${seconds} s`, preview: `Durée : ${seconds} secondes.` };
++    },
++    async run(args, ctx) {
++      if (!eyes) return { ok: false, error: 'Module yeux indisponible.' };
++      return eyes.startShare({ seconds: args.seconds || SHARE_DEFAULT_SECONDS, source: ctx.source });
++    },
++    modelResult: (result) => ({ seconds: result && result.seconds })
++  };
++
++  const stopShareTool = {
++    name: 'stop_screen_share',
++    level: 1,
++    exposeToModel: true,
++    verifies: true,
++    description: "Arrête le partage d'écran en cours. À utiliser quand l'utilisateur demande d'arrêter de regarder son écran.",
++    parameters: { type: 'object', properties: {} },
++    describe: () => ({ summary: 'arrêt du partage' }),
++    async run() {
++      if (!eyes) return { ok: false, error: 'Module yeux indisponible.' };
++      return eyes.stopShare('demandé à Sarra');
++    },
++    modelResult: (result) => ({ wasSharing: Boolean(result && result.wasSharing) })
++  };
++
+   const openUrlTool = {
+     name: 'open_url',
+     level: 1,
+@@ -154,7 +212,7 @@
+     }
+   };
+ 
+-  return [typeTextTool, seeScreenTool, openUrlTool];
++  return [typeTextTool, seeScreenTool, shareScreenTool, stopShareTool, openUrlTool];
+ }
+ 
+ module.exports = { createDefaultTools, parseOpenUrl, isLocalHost, MAX_TYPE_CHARS };
+diff -ruN a/desktop/lib/eyes/frame-diff.js b/desktop/lib/eyes/frame-diff.js
+--- a/desktop/lib/eyes/frame-diff.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/eyes/frame-diff.js	2026-12-02 03:00:35.377487613 +0000
+@@ -0,0 +1,34 @@
++'use strict';
++
++/**
++ * frame-diff.js — détection de changement d'écran (repris de Sarra-Ocr1, frameSampler.js).
++ *
++ * L'image est ramenée à une grille 32×32 en niveaux de gris ; deux grilles sont comparées par leur écart
++ * absolu moyen (0–255). Une image n'est « significative » que si l'écart dépasse le seuil : un écran qui
++ * ne bouge pas n'envoie rien.
++ */
++
++const GRID_WIDTH = 32;
++const GRID_HEIGHT = 32;
++const GRID_SIZE = GRID_WIDTH * GRID_HEIGHT;
++const DEFAULT_DIFF_THRESHOLD = 15;
++
++/** Moyenne R, V, B de chaque pixel d'un tampon à 4 octets par pixel (RGBA ou BGRA : l'ordre est sans effet). */
++function computeGrayGridFromRGBA(data, width = GRID_WIDTH, height = GRID_HEIGHT) {
++  const grid = new Array(width * height);
++  for (let i = 0; i < width * height; i += 1) {
++    const base = i * 4;
++    grid[i] = (data[base] + data[base + 1] + data[base + 2]) / 3;
++  }
++  return grid;
++}
++
++/** Écart absolu moyen entre deux grilles de même taille ; 0 si elles sont inutilisables. */
++function computeDiff(gridA, gridB) {
++  if (!Array.isArray(gridA) || !Array.isArray(gridB) || gridA.length !== gridB.length || gridA.length === 0) return 0;
++  let sum = 0;
++  for (let i = 0; i < gridA.length; i += 1) sum += Math.abs(gridA[i] - gridB[i]);
++  return sum / gridA.length;
++}
++
++module.exports = { GRID_WIDTH, GRID_HEIGHT, GRID_SIZE, DEFAULT_DIFF_THRESHOLD, computeGrayGridFromRGBA, computeDiff };
+diff -ruN a/desktop/lib/eyes/index.js b/desktop/lib/eyes/index.js
+--- a/desktop/lib/eyes/index.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/eyes/index.js	2026-12-02 03:01:01.122368754 +0000
+@@ -0,0 +1,8 @@
++'use strict';
++
++module.exports = {
++  ...require('./frame-diff'),
++  ...require('./intents'),
++  ...require('./state-machine'),
++  ...require('./share-controller')
++};
+diff -ruN a/desktop/lib/eyes/intents.js b/desktop/lib/eyes/intents.js
+--- a/desktop/lib/eyes/intents.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/eyes/intents.js	2026-12-02 03:06:46.411294578 +0000
+@@ -0,0 +1,114 @@
++'use strict';
++
++/**
++ * intents.js — commandes vocales des yeux (reprises de Sarra-Ocr1, intents.js).
++ *
++ * Pipeline : normalisation (minuscules, sans accents ni ponctuation) puis comparaison avec des phrases types :
++ *   1. phrase exacte                          -> confiance 1,0
++ *   2. phrase type contenue en mots entiers   -> confiance 0,9   (ajout : « Sarra, regarde mon écran s'il te plaît »)
++ *   3. Levenshtein sur toute la phrase < 0,3  -> confiance 1 - distance
++ *
++ * Une phrase négative n'arme jamais (« ne regarde pas mon écran » arrête, au contraire).
++ * Une commande vocale ne fait qu'ARMER : « regarde mon écran » ouvre la demande de confirmation, jamais la
++ * capture elle-même. « arrête de regarder » arrête tout de suite (direction sans risque).
++ */
++
++const INTENTS = Object.freeze({ WATCH_START: 'watch.start', WATCH_STOP: 'watch.stop' });
++
++const PATTERNS = Object.freeze({
++  [INTENTS.WATCH_START]: Object.freeze([
++    'regarde mon ecran',
++    'regarde lecran',
++    'ouvre les yeux',
++    'tu peux voir mon ecran',
++    'partage mon ecran',
++    'jette un oeil a mon ecran'
++  ]),
++  [INTENTS.WATCH_STOP]: Object.freeze([
++    'arrete de regarder',
++    'arrete le partage',
++    'ferme les yeux',
++    'ne regarde plus',
++    'ne regarde pas',
++    'stop le partage',
++    'stoppe le partage'
++  ])
++});
++
++/** Minuscules, sans accents, apostrophes supprimées, tout le reste en espaces. */
++function normalize(text) {
++  if (typeof text !== 'string') return '';
++  return text
++    .toLowerCase()
++    .normalize('NFD').replace(/[̀-ͯ]/g, '')
++    .replace(/œ/g, 'oe').replace(/æ/g, 'ae')
++    .replace(/[-–—]/g, ' ')
++    .replace(/['’´`]/g, '')
++    .replace(/[^a-z0-9 ]/g, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
++
++function levenshtein(a, b) {
++  if (a === b) return 0;
++  if (!a.length) return b.length;
++  if (!b.length) return a.length;
++  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
++  for (let i = 1; i <= a.length; i += 1) {
++    const curr = [i];
++    for (let j = 1; j <= b.length; j += 1) {
++      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
++    }
++    prev = curr;
++  }
++  return prev[b.length];
++}
++
++function containsWords(haystack, needle) {
++  return ` ${haystack} `.includes(` ${needle} `);
++}
++
++/**
++ * Une phrase négative (« ne regarde pas mon écran », « surtout pas », « jamais ») ne peut JAMAIS armer le partage.
++ * Elle peut en revanche l'arrêter : c'est la direction sans risque.
++ */
++const NEGATIONS = Object.freeze(['ne', 'pas', 'jamais', 'plus', 'sans', 'interdit', 'interdis']);
++function isNegated(spoken) {
++  const words = spoken.split(' ');
++  return NEGATIONS.some((w) => words.includes(w));
++}
++
++/** @returns {{intent:string, confidence:number, matchedPattern:string}|null} */
++function matchIntent(text, { levenshteinThreshold = 0.3, confidenceThreshold = 0.5 } = {}) {
++  const spoken = normalize(text);
++  if (!spoken) return null;
++  let best = null;
++  const negated = isNegated(spoken);
++  for (const [intent, patterns] of Object.entries(PATTERNS)) {
++    if (negated && intent === INTENTS.WATCH_START) continue;
++    for (const pattern of patterns) {
++      let confidence = 0;
++      if (spoken === pattern) confidence = 1;
++      else if (containsWords(spoken, pattern)) confidence = 0.9;
++      else {
++        const maxLen = Math.max(spoken.length, pattern.length);
++        if (Math.abs(spoken.length - pattern.length) <= maxLen * levenshteinThreshold) {
++          const distance = levenshtein(spoken, pattern) / maxLen;
++          if (distance < levenshteinThreshold) confidence = 1 - distance;
++        }
++      }
++      if (confidence >= confidenceThreshold && (!best || confidence > best.confidence)) {
++        best = { intent, confidence, matchedPattern: pattern };
++      }
++    }
++  }
++  return best;
++}
++
++/** Une question qui demande de lire du texte demande aussi une capture plus fine. */
++function detectTextMode(question) {
++  const q = normalize(String(question == null ? '' : question));
++  return ['lis', 'texte', 'ecrit', 'code'].some((word) => containsWords(q, word) || q.includes(word));
++}
++
++module.exports = { INTENTS, PATTERNS, normalize, matchIntent, detectTextMode };
+diff -ruN a/desktop/lib/eyes/share-controller.js b/desktop/lib/eyes/share-controller.js
+--- a/desktop/lib/eyes/share-controller.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/eyes/share-controller.js	2026-12-02 03:06:46.211527352 +0000
+@@ -0,0 +1,249 @@
++'use strict';
++
++/**
++ * share-controller.js — partage d'écran limité vers la session Gemini Live (cahier V2.2, §5).
++ *
++ * Garanties (testées) :
++ *  - aucune capture tant qu'un partage n'a pas été démarré : le démarrage suppose que la confirmation du
++ *    processus principal (outil `share_screen`, niveau 2) a déjà eu lieu ;
++ *  - une pastille doit être visible pour démarrer, et à chaque tick pendant tout le partage ; si elle
++ *    disparaît, le partage s'arrête sur-le-champ ;
++ *  - le partage s'arrête seul à la fin de la durée fixée (120 s au plus) ; la pastille n'est retirée qu'après
++ *    l'arrêt de la capture ;
++ *  - chaque capture apparaît dans le journal (envoyée ou ignorée), sans jamais y mettre l'image ;
++ *  - les images ne vivent que dans des variables locales : ni disque, ni console, ni journal, ni cache.
++ *    Ce module n'importe ni `fs` ni `child_process` et n'appelle jamais `console`.
++ *
++ * Tout est injecté (capture, envoi, pastille, journal, horloge, minuteries) : testable sans Electron.
++ */
++
++const { computeDiff, DEFAULT_DIFF_THRESHOLD } = require('./frame-diff');
++const { createEyesMachine } = require('./state-machine');
++
++const DEFAULT_LIMITS = Object.freeze({
++  minSeconds: 10,
++  defaultSeconds: 60,
++  maxSeconds: 120,           // durée documentée d'une session audio + vidéo sans gestion de session
++  intervalMs: 2000,          // cadence d'échantillonnage (l'API Live accepte 1 image par seconde au plus)
++  diffThreshold: DEFAULT_DIFF_THRESHOLD,
++  maxFramesPerMin: 30,
++  maxConsecutiveFailures: 5,
++  maxSendFailures: 3,
++  maxWidth: 1280,
++  quality: 70
++});
++
++const TICK_MS = 1000;
++const clampInt = (value, min, max, fallback) => {
++  const n = Math.round(Number(value));
++  if (!Number.isFinite(n)) return fallback;
++  return Math.max(min, Math.min(max, n));
++};
++
++/**
++ * @param {object} deps
++ * @param {(opts:{maxWidth:number,quality:number})=>Promise<{ok:boolean,jpegBase64?:string,grid?:number[],width?:number,height?:number,bytes?:number,error?:string}>} deps.captureFrame
++ * @param {(jpegBase64:string, mimeType:string)=>boolean} deps.sendFrame
++ * @param {()=>boolean} deps.hasSession           session vocale ouverte ?
++ * @param {{record:Function}} deps.journal
++ * @param {{show:Function, update?:Function, hide:Function, isVisible:()=>boolean}} deps.badge
++ */
++function createEyes({
++  captureFrame,
++  sendFrame,
++  hasSession,
++  journal,
++  badge,
++  onState = () => {},
++  now = Date.now,
++  setIntervalFn = setInterval,
++  clearIntervalFn = clearInterval,
++  limits = {}
++} = {}) {
++  for (const [name, fn] of Object.entries({ captureFrame, sendFrame, hasSession })) {
++    if (typeof fn !== 'function') throw new TypeError(`createEyes: ${name} est requis`);
++  }
++  if (!journal || typeof journal.record !== 'function') throw new TypeError('createEyes: journal requis');
++  if (!badge || typeof badge.show !== 'function' || typeof badge.hide !== 'function' || typeof badge.isVisible !== 'function') {
++    throw new TypeError('createEyes: pastille requise (show, hide, isVisible)');
++  }
++
++  const L = { ...DEFAULT_LIMITS, ...limits };
++  const machine = createEyesMachine({ now });
++  let session = null;
++  let generation = 0;
++
++  const log = (result, detail) => journal.record({ tool: 'partage_écran', level: 2, result, detail, source: 'yeux' });
++  const emit = () => { try { onState(status()); } catch (_) { /* l'interface ne casse pas le partage */ } };
++
++  function status() {
++    const s = session;
++    return {
++      state: machine.state,
++      sharing: Boolean(s),
++      endsAt: s ? s.endsAt : null,
++      remainingMs: s ? Math.max(0, s.endsAt - now()) : 0,
++      captured: s ? s.stats.captured : 0,
++      sent: s ? s.stats.sent : 0
++    };
++  }
++
++  /** Démarre un partage. Appelé uniquement par l'outil `share_screen`, après le clic de l'utilisateur. */
++  function startShare({ seconds, source = '' } = {}) {
++    if (session) return { ok: false, error: 'Un partage est déjà en cours.' };
++    if (!hasSession()) return { ok: false, error: "Démarrez d'abord la conversation vocale : le partage passe par elle." };
++
++    const duration = clampInt(seconds, L.minSeconds, L.maxSeconds, L.defaultSeconds);
++    const startedAt = now();
++    const endsAt = startedAt + duration * 1000;
++
++    machine.transition('arm');
++    machine.transition('granted');
++
++    // Pas de pastille, pas de capture.
++    let shown = false;
++    try { shown = badge.show({ endsAt, seconds: duration }) === true; } catch (_) { shown = false; }
++    if (!shown) {
++      machine.transition('stop');
++      log('refusé', 'pastille impossible à afficher');
++      emit();
++      return { ok: false, error: "Impossible d'afficher la pastille de partage : le partage n'a pas démarré." };
++    }
++
++    generation += 1;
++    const gen = generation;
++    session = {
++      gen,
++      endsAt,
++      capturing: false,
++      prevGrid: null,
++      recent: [],
++      failures: 0,
++      sendFailures: 0,
++      lastCaptureAt: null,
++      stats: { captured: 0, sent: 0, skipped: 0 },
++      timer: null
++    };
++    session.timer = setIntervalFn(() => tick(gen), TICK_MS);
++    log('démarré', `${duration} s${source ? `, demandé par ${source}` : ''}`);
++    emit();
++    void capture(gen); // première image tout de suite : Sarra voit l'écran dès le début
++    return { ok: true, seconds: duration, endsAt };
++  }
++
++  function tick(gen) {
++    const s = session;
++    if (!s || s.gen !== gen) return;
++    if (now() >= s.endsAt) {
++      stopShare('durée atteinte');
++      return;
++    }
++    let visible = false;
++    try { visible = badge.isVisible() === true; } catch (_) { visible = false; }
++    if (!visible) {
++      stopShare('pastille fermée');
++      return;
++    }
++    if (!hasSession()) {
++      stopShare('session vocale fermée');
++      return;
++    }
++    try { if (badge.update) badge.update({ remainingMs: Math.max(0, s.endsAt - now()), endsAt: s.endsAt }); } catch (_) { /* non bloquant */ }
++    if (s.lastCaptureAt == null || now() - s.lastCaptureAt >= L.intervalMs) void capture(gen);
++  }
++
++  async function capture(gen) {
++    const s = session;
++    if (!s || s.gen !== gen || s.capturing) return;
++    s.capturing = true;
++    s.lastCaptureAt = now();
++    try {
++      let frame;
++      try {
++        frame = await captureFrame({ maxWidth: L.maxWidth, quality: L.quality });
++      } catch (error) {
++        frame = { ok: false, error: error && error.message ? error.message : 'capture impossible' };
++      }
++      if (!session || session.gen !== gen) {
++        // Arrêt pendant la capture : l'image est jetée, mais la capture reste au journal.
++        log('capture jetée', 'arrêt pendant la capture');
++        return;
++      }
++
++      s.stats.captured += 1;
++      const n = s.stats.captured;
++      if (!frame || frame.ok !== true || typeof frame.jpegBase64 !== 'string' || !frame.jpegBase64) {
++        s.failures += 1;
++        log('capture échouée', `n°${n} : ${(frame && frame.error) || 'image vide'}`);
++        if (s.failures >= L.maxConsecutiveFailures) stopShare('erreurs de capture répétées');
++        return;
++      }
++      s.failures = 0;
++
++      const diff = s.prevGrid ? computeDiff(s.prevGrid, frame.grid) : Infinity;
++      s.prevGrid = frame.grid;
++      if (diff < L.diffThreshold) {
++        s.stats.skipped += 1;
++        log('capture ignorée', `n°${n} : écran inchangé`);
++        return;
++      }
++
++      const t = now();
++      s.recent = s.recent.filter((ts) => t - ts < 60000);
++      if (s.recent.length >= L.maxFramesPerMin) {
++        s.stats.skipped += 1;
++        log('capture ignorée', `n°${n} : limite de ${L.maxFramesPerMin} images par minute`);
++        return;
++      }
++
++      if (!hasSession()) {
++        stopShare('session vocale fermée');
++        return;
++      }
++      let visible = false;
++      try { visible = badge.isVisible() === true; } catch (_) { visible = false; }
++      if (!visible) {
++        stopShare('pastille fermée');
++        return;
++      }
++
++      let sent = false;
++      try { sent = sendFrame(frame.jpegBase64, 'image/jpeg') === true; } catch (_) { sent = false; }
++      if (!sent) {
++        s.sendFailures += 1;
++        log('capture non envoyée', `n°${n} : session indisponible`);
++        if (s.sendFailures >= L.maxSendFailures) stopShare('envoi impossible');
++        return;
++      }
++      s.sendFailures = 0;
++      s.recent.push(t);
++      s.stats.sent += 1;
++      log('capture envoyée', `n°${n}, ${frame.width || '?'}×${frame.height || '?'}, ${Math.round((frame.bytes || 0) / 1024)} ko`);
++    } finally {
++      if (session && session.gen === gen) session.capturing = false;
++    }
++  }
++
++  /** Arrête le partage. La capture est coupée AVANT le retrait de la pastille. */
++  function stopShare(reason = 'arrêt demandé') {
++    const s = session;
++    if (!s) return { ok: true, wasSharing: false };
++    session = null;
++    try { clearIntervalFn(s.timer); } catch (_) { /* déjà arrêtée */ }
++    try { machine.transition('stop'); } catch (_) { /* état déjà revenu à blind */ }
++    log('terminé', `${reason} · ${s.stats.sent} envoyée(s), ${s.stats.skipped} ignorée(s) sur ${s.stats.captured}`);
++    try { badge.hide(); } catch (_) { /* la pastille peut déjà être fermée */ }
++    emit();
++    return { ok: true, wasSharing: true, reason, ...s.stats };
++  }
++
++  return {
++    startShare,
++    stopShare,
++    isSharing: () => Boolean(session),
++    status,
++    machine
++  };
++}
++
++module.exports = { createEyes, DEFAULT_LIMITS };
+diff -ruN a/desktop/lib/eyes/state-machine.js b/desktop/lib/eyes/state-machine.js
+--- a/desktop/lib/eyes/state-machine.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/eyes/state-machine.js	2026-12-02 03:00:35.380640687 +0000
+@@ -0,0 +1,64 @@
++'use strict';
++
++/**
++ * state-machine.js — états des yeux (repris de Sarra-Ocr1, state-machine.js).
++ *
++ *   blind --arm--> arming --granted--> watching --analyze--> thinking --done--> watching
++ *                  |  cancel/stop        |  stop                |  stop
++ *                  v                     v                      v
++ *                blind <------------- blind <------------------ blind
++ *   blind --snapshot--> thinking --finish--> blind          (coup d'œil unique, sans partage)
++ *   tout état actif : fail --> error ;  error --stop--> blind
++ *
++ * Aucune capture, aucun appel réseau : la machine ne fait que dire où l'on en est. Une transition interdite
++ * lève une erreur (un événement ignoré en silence cacherait un bogue).
++ */
++
++const STATES = Object.freeze(['blind', 'arming', 'watching', 'thinking', 'error']);
++
++const TRANSITIONS = Object.freeze({
++  blind: Object.freeze({ arm: 'arming', snapshot: 'thinking' }),
++  arming: Object.freeze({ granted: 'watching', cancel: 'blind', stop: 'blind', fail: 'error' }),
++  watching: Object.freeze({ analyze: 'thinking', stop: 'blind', fail: 'error' }),
++  thinking: Object.freeze({ done: 'watching', finish: 'blind', stop: 'blind', fail: 'error' }),
++  error: Object.freeze({ stop: 'blind' })
++});
++
++class EyesStateError extends Error {
++  constructor(event, from) {
++    super(`Transition interdite : « ${event} » depuis l'état « ${from} »`);
++    this.name = 'EyesStateError';
++    this.event = event;
++    this.from = from;
++  }
++}
++
++function createEyesMachine({ now = Date.now } = {}) {
++  let state = 'blind';
++  const history = [];
++  const listeners = new Set();
++
++  function transition(event) {
++    const next = TRANSITIONS[state] && TRANSITIONS[state][event];
++    if (!next) throw new EyesStateError(event, state);
++    const from = state;
++    state = next;
++    const entry = { event, from, to: next, at: now() };
++    history.push(entry);
++    if (history.length > 100) history.shift();
++    for (const listener of [...listeners]) {
++      try { listener(entry); } catch (_) { /* un abonné ne casse jamais la machine */ }
++    }
++    return state;
++  }
++
++  return {
++    get state() { return state; },
++    can: (event) => Boolean(TRANSITIONS[state] && TRANSITIONS[state][event]),
++    transition,
++    history: () => history.map((e) => ({ ...e })),
++    onTransition: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }
++  };
++}
++
++module.exports = { STATES, TRANSITIONS, EyesStateError, createEyesMachine };
+diff -ruN a/desktop/lib/live-instruction.js b/desktop/lib/live-instruction.js
+--- a/desktop/lib/live-instruction.js	2026-12-02 02:57:56.468410066 +0000
++++ b/desktop/lib/live-instruction.js	2026-12-02 03:01:39.406247700 +0000
+@@ -73,6 +73,13 @@
+   }
+ 
+   blocks.push(
++    "Yeux : tu ne vois l'écran que si l'utilisateur te le montre. Pour un coup d'œil ponctuel, appelle `see_screen` ; l'utilisateur doit cliquer pour l'autoriser. " +
++      "Pour voir en continu, c'est l'utilisateur qui lance le partage (en disant « regarde mon écran », par le menu de l'avatar ou avec Ctrl+Maj+E) : tu ne peux pas le démarrer toi-même. " +
++      "Quand le partage est actif, tu reçois l'écran en direct, une image toutes les 2 secondes environ quand il change : décris seulement ce que tu vois vraiment, et dis-le si l'image est floue ou absente. " +
++      "Si l'utilisateur te demande d'arrêter de regarder, appelle `stop_screen_share`."
++  );
++
++  blocks.push(
+     "Outil de saisie clavier actif : quand l'utilisateur te demande d'écrire, taper ou dicter un texte dans le champ où se trouve son curseur, appelle l'outil `type_text` avec le texte exact à insérer. L'utilisateur doit confirmer dans une boîte de dialogue, et tu ne peux pas appuyer sur Entrée : dis-lui de valider lui-même. Si la saisie est refusée, n'insiste pas."
+   );
+ 
+diff -ruN a/desktop/lib/screen-vision.js b/desktop/lib/screen-vision.js
+--- a/desktop/lib/screen-vision.js	2026-12-02 02:57:56.468439953 +0000
++++ b/desktop/lib/screen-vision.js	2026-12-02 03:01:10.721781175 +0000
+@@ -8,6 +8,7 @@
+  */
+ 
+ const { desktopCapturer, screen } = require('electron');
++const { GRID_WIDTH, GRID_HEIGHT, computeGrayGridFromRGBA } = require('./eyes/frame-diff');
+ 
+ // Désactivée par défaut : aucune capture automatique. La vision se déclenche à la demande
+ // (outil `see_screen`, IPC `screen:analyze`) ou par `includeScreen: true` sur un message.
+@@ -88,6 +89,40 @@
+ }
+ 
+ /**
++ * Image du partage d'écran : JPEG base64 + petite grille 32×32 pour détecter les changements.
++ * Ne touche ni au cache de `capturePrimaryScreen` ni au disque ; l'image n'existe que dans la valeur rendue.
++ */
++async function captureFrameForShare({ maxWidth = 1280, quality = 70 } = {}) {
++  try {
++    const primary = screen.getPrimaryDisplay();
++    const { width = 1920, height = 1080 } = primary?.size || {};
++    const thumbW = Math.max(320, Math.min(1920, Math.round(maxWidth)));
++    const thumbH = Math.max(180, Math.round(thumbW * (height / Math.max(1, width))));
++    const sources = await desktopCapturer.getSources({
++      types: ['screen'],
++      thumbnailSize: { width: thumbW, height: thumbH },
++      fetchWindowIcons: false,
++    });
++    if (!sources || !sources.length) return { ok: false, error: 'Aucun écran détecté.' };
++    const primaryId = primary?.id ? String(primary.id) : null;
++    const picked = (primaryId && sources.find((s) => String(s.display_id) === primaryId)) || sources[0];
++    const jpeg = picked.thumbnail.toJPEG(Math.max(40, Math.min(95, Math.round(quality))));
++    if (!jpeg || jpeg.length < 100) return { ok: false, error: 'Capture écran vide.' };
++    const bitmap = picked.thumbnail.resize({ width: GRID_WIDTH, height: GRID_HEIGHT, quality: 'good' }).toBitmap();
++    return {
++      ok: true,
++      jpegBase64: jpeg.toString('base64'),
++      grid: computeGrayGridFromRGBA(bitmap, GRID_WIDTH, GRID_HEIGHT),
++      width: thumbW,
++      height: thumbH,
++      bytes: jpeg.length,
++    };
++  } catch (error) {
++    return { ok: false, error: error?.message || 'Erreur capture écran' };
++  }
++}
++
++/**
+  * Capture l'écran principal et demande une analyse concise via Gemini Vision.
+  */
+ async function analyzeCurrentScreen({ state, prompt, gemini, maxWidth, quality } = {}) {
+@@ -115,5 +150,6 @@
+   setEnabled,
+   getStatus,
+   capturePrimaryScreen,
++  captureFrameForShare,
+   analyzeCurrentScreen,
+ };
+diff -ruN a/desktop/live.js b/desktop/live.js
+--- a/desktop/live.js	2026-12-02 02:57:56.468209390 +0000
++++ b/desktop/live.js	2026-12-02 03:01:39.405441141 +0000
+@@ -87,6 +87,10 @@
+         },
+       },
+     },
++    {
++      name: 'stop_screen_share',
++      description: "Arrête le partage d'écran en cours. À utiliser quand l'utilisateur demande d'arrêter de regarder son écran.",
++    },
+   ],
+ };
+ 
+diff -ruN a/desktop/main.js b/desktop/main.js
+--- a/desktop/main.js	2026-12-02 02:58:02.137263861 +0000
++++ b/desktop/main.js	2026-12-02 03:02:31.677965290 +0000
+@@ -50,6 +50,8 @@
+ const { cspHeader } = require('./lib/csp');
+ const { createPermissionPolicy, sameOrigin } = require('./lib/permissions');
+ const { createBrokerRuntime } = require('./lib/broker');
++const { createEyes, matchIntent: matchEyesIntent, INTENTS: EYES_INTENTS } = require('./lib/eyes');
++const { createEyesBadge } = require('./eyes-badge');
+ const { TtsHostBridge, DEFAULT_HOST, DEFAULT_PORT } = require('./lib/tts-bridge');
+ const { LiveManager } = require('./live');
+ const { composeLiveInstruction } = require('./lib/live-instruction');
+@@ -73,6 +75,7 @@
+ const SHORTCUT_INTERACTIVE_LOCK = 'CommandOrControl+Shift+L';
+ const SHORTCUT_QUIT = 'CommandOrControl+Shift+Q';
+ const SHORTCUT_STOP = 'CommandOrControl+Shift+X';   // arrêt d'urgence du broker
++const SHORTCUT_EYES = 'CommandOrControl+Shift+E';   // démarre (avec confirmation) ou arrête le partage d'écran
+ 
+ const isDev = !app.isPackaged;
+ 
+@@ -95,6 +98,7 @@
+ /** Sessions Gemini Live : id -> { owner, input, output[] } (transcriptions). */
+ let liveManager = null;
+ const liveSessions = new Map();
++let activeLiveSessionId = null;   // session vocale qui reçoit les images du partage d'écran
+ 
+ let isQuitting = false;
+ let hitTestTimer = null;
+@@ -133,11 +137,14 @@
+ 
+ /* Confirmation de niveau 2 : boîte native du processus principal, jamais le modèle ni un « oui » prononcé. */
+ async function requestApproval({ title, confirmLabel, note, preview, source, signal }) {
+-  const origin = source === 'live'
+-    ? 'Sarra le demande à voix haute.'
+-    : source === 'chat'
+-      ? 'Commande « écris … » du chat.'
+-      : "Demande venue d'une fenêtre de l'application.";
++  const origins = {
++    live: 'Sarra le demande à voix haute.',
++    voice: 'Vous avez demandé à Sarra de regarder votre écran.',
++    chat: 'Commande « écris … » du chat.',
++    menu: "Demande depuis le menu de l'avatar.",
++    shortcut: 'Raccourci Ctrl+Maj+E.'
++  };
++  const origin = origins[source] || "Demande venue d'une fenêtre de l'application.";
+   const detail = [origin, preview, note, 'Cette autorisation ne vaut que pour cette action, une seule fois.']
+     .filter(Boolean)
+     .join('\n\n');
+@@ -172,6 +179,14 @@
+   } catch (_) { /* notification facultative */ }
+ }
+ 
++/* Yeux : le broker et le partage d'écran se référencent l'un l'autre ; `eyes` est créé juste après le journal. */
++let eyes = null;
++const eyesRef = {
++  isSharing: () => Boolean(eyes && eyes.isSharing()),
++  startShare: (opts) => (eyes ? eyes.startShare(opts) : { ok: false, error: 'Module yeux indisponible.' }),
++  stopShare: (reason) => (eyes ? eyes.stopShare(reason) : { ok: true, wasSharing: false })
++};
++
+ const { broker, journal } = createBrokerRuntime({
+   journalFile: journalFilePath(),
+   requestApproval,
+@@ -182,10 +197,51 @@
+   gemini,
+   shell,
+   getState: () => store.state,
++  eyes: eyesRef,
+   logger: console
+ });
+ 
++const eyesBadge = createEyesBadge({
++  onStopClick: () => eyesRef.stopShare('bouton de la pastille'),
++  onClosed: () => eyesRef.stopShare('pastille fermée'),
++  logger: console
++});
++
++eyes = createEyes({
++  captureFrame: (opts) => screenVision.captureFrameForShare(opts),
++  sendFrame: (data, mimeType) => Boolean(liveManager && activeLiveSessionId && liveManager.sendVideo(activeLiveSessionId, data, mimeType)),
++  hasSession: () => Boolean(liveManager && activeLiveSessionId && liveSessions.has(activeLiveSessionId)),
++  journal,
++  badge: eyesBadge,
++  onState: (state) => broadcast('eyes:state', state)
++});
++
++/* Commandes vocales : « regarde mon écran » n'ARME que la demande de confirmation ; « arrête de regarder » coupe tout de suite. */
++let lastEyesPromptAt = 0;
++function handleEyesIntent(match) {
++  if (!match) return;
++  if (match.intent === EYES_INTENTS.WATCH_STOP) {
++    if (eyesRef.isSharing()) eyesRef.stopShare('commande vocale');
++    return;
++  }
++  if (match.intent === EYES_INTENTS.WATCH_START) {
++    const t = Date.now();
++    if (eyesRef.isSharing() || t - lastEyesPromptAt < 20000) return;
++    lastEyesPromptAt = t;
++    void broker.request({ tool: 'share_screen', args: {} }, { source: 'voice' });
++  }
++}
++
++function toggleEyes(origin) {
++  if (eyesRef.isSharing()) {
++    eyesRef.stopShare(origin === 'shortcut' ? 'raccourci' : 'menu');
++    return;
++  }
++  void broker.request({ tool: 'share_screen', args: {} }, { source: origin });
++}
++
+ /* L'arrêt d'urgence coupe aussi la capture d'écran (vision éteinte, dernière image oubliée). */
++broker.onStop(() => eyesRef.stopShare("arrêt d'urgence"));
+ broker.onStop(() => {
+   const res = screenVision.setEnabled(false);
+   broadcast('screen:status', res);
+@@ -929,6 +985,11 @@
+   ipcMain.on('app:menu', (event) => {
+     const menu = Menu.buildFromTemplate([
+       { label: 'Arrêt d’urgence', accelerator: SHORTCUT_STOP, click: () => emergencyStop('menu') },
++      {
++        label: eyesRef.isSharing() ? 'Arrêter le partage d’écran' : 'Partager l’écran avec Sarra…',
++        accelerator: SHORTCUT_EYES,
++        click: () => toggleEyes('menu')
++      },
+       { type: 'separator' },
+       { label: 'Réglages…', accelerator: SHORTCUT_TOGGLE_SETTINGS, click: () => toggleSettingsWindow(true) },
+       { label: 'Recentrer l’avatar', click: () => recenterAvatar() },
+@@ -1041,6 +1102,13 @@
+     return broker.forModel(res);
+   });
+   ipcMain.handle('tools:stop', () => emergencyStop('interface'));
++  ipcMain.handle('eyes:start', async (event, payload = {}) => {
++    const seconds = Number(payload && payload.seconds);
++    const res = await broker.request({ tool: 'share_screen', args: Number.isFinite(seconds) ? { seconds } : {} }, { source: 'ipc' });
++    return uiResult(res);
++  });
++  ipcMain.handle('eyes:stop', () => eyesRef.stopShare('interface'));
++  ipcMain.handle('eyes:status', () => (eyes ? eyes.status() : { state: 'blind', sharing: false }));
+   ipcMain.handle('tools:status', () => broker.status());
+   ipcMain.handle('tools:journal', (event, count) => journal.tail(Math.min(200, Math.max(1, Number(count) || 50))));
+ 
+@@ -1278,6 +1346,7 @@
+         if (liveEvent.type === 'input-text' && liveEvent.finished && liveEvent.text) {
+           session.input = liveEvent.text;
+           broker.newSequence();
++          handleEyesIntent(matchEyesIntent(liveEvent.text));
+         }
+         if (liveEvent.type === 'text' && liveEvent.text) {
+           session.output = session.output || [];
+@@ -1291,12 +1360,17 @@
+           }
+           commitLiveTurn(liveEvent.sessionId, session, true);
+           liveSessions.delete(liveEvent.sessionId);
++          if (liveEvent.sessionId === activeLiveSessionId) {
++            activeLiveSessionId = null;
++            eyesRef.stopShare('session vocale fermée');
++          }
+         }
+       }
+     });
+ 
+     if (result && result.ok) {
+       liveSessions.set(result.sessionId, turnBuffer);
++      activeLiveSessionId = result.sessionId;
+       console.log(`[live] session ${result.sessionId} (${result.model}/${result.voice})`);
+     }
+     return result;
+@@ -1304,6 +1378,7 @@
+ 
+   ipcMain.on('live:stop', (event, payload = {}) => {
+     if (!liveManager) return;
++    eyesRef.stopShare('conversation vocale arrêtée');
+     if (payload.sessionId) {
+       commitLiveTurn(payload.sessionId, null, true);
+       liveSessions.delete(payload.sessionId);
+@@ -1447,7 +1522,8 @@
+       toggleSettings: SHORTCUT_TOGGLE_SETTINGS,
+       interactiveLock: SHORTCUT_INTERACTIVE_LOCK,
+       quit: SHORTCUT_QUIT,
+-      stop: SHORTCUT_STOP
++      stop: SHORTCUT_STOP,
++      eyes: SHORTCUT_EYES
+     }
+   }));
+ 
+@@ -1493,10 +1569,12 @@
+   }, 'interactive');
+   register(SHORTCUT_QUIT, () => quitApp(), 'quit');
+   register(SHORTCUT_STOP, () => emergencyStop('raccourci'), 'stop');
++  register(SHORTCUT_EYES, () => toggleEyes('shortcut'), 'eyes');
+ }
+ 
+ function quitApp() {
+   isQuitting = true;
++  eyesRef.stopShare('fermeture de Sarra');
+   app.quit();
+ }
+ 
+diff -ruN a/desktop/preload.js b/desktop/preload.js
+--- a/desktop/preload.js	2026-12-02 02:57:56.481892211 +0000
++++ b/desktop/preload.js	2026-12-02 03:02:31.678423579 +0000
+@@ -262,6 +262,7 @@
+       'tts:event',
+       'live:event',
+       'broker:event',
++      'eyes:state',
+       'vrm:missing',
+       'vrm:status',
+       'click-through:changed',
+@@ -334,6 +335,11 @@
+   getToolsStatus: () => ipcRenderer.invoke('tools:status'),
+   getActionJournal: (count) => ipcRenderer.invoke('tools:journal', count),
+ 
++  /* Yeux : partage d'écran limité (confirmation native, pastille visible) */
++  startScreenShare: (seconds) => ipcRenderer.invoke('eyes:start', { seconds }),
++  stopScreenShare: () => ipcRenderer.invoke('eyes:stop'),
++  getEyesStatus: () => ipcRenderer.invoke('eyes:status'),
++
+   /* Module Type Text (saisie dans le champ actif) */
+   typeText: (text, opts = {}) => ipcRenderer.invoke('keyboard:type', { text, ...(opts || {}) }),
+ 
+diff -ruN a/desktop/tests/broker.test.cjs b/desktop/tests/broker.test.cjs
+--- a/desktop/tests/broker.test.cjs	2026-12-02 02:57:56.482247090 +0000
++++ b/desktop/tests/broker.test.cjs	2026-12-02 03:02:58.168411331 +0000
+@@ -22,6 +22,7 @@
+ const { createTokenStore } = require(path.join(BROKER_DIR, 'tokens.js'));
+ const { validate, toGeminiParameters } = require(path.join(BROKER_DIR, 'schema.js'));
+ const { createDefaultTools, parseOpenUrl, isLocalHost } = require(path.join(BROKER_DIR, 'tools.js'));
++const { toGeminiDeclaration } = require(path.join(BROKER_DIR, 'index.js'));
+ 
+ const silent = { warn() {}, error() {}, log() {} };
+ const tick = () => new Promise((resolve) => setImmediate(resolve));
+@@ -631,8 +632,7 @@
+     if (decl.name === 'set_emotion') continue; // animation de l'avatar : aucune action sur l'ordinateur
+     const def = byName.get(decl.name);
+     assert.ok(def && def.exposeToModel, `${decl.name} doit être un outil du broker exposé au modèle`);
+-    assert.deepEqual(decl.parameters, toGeminiParameters(def.parameters), `schéma de ${decl.name}`);
+-    assert.equal(decl.description, def.description, `description de ${decl.name}`);
++    assert.deepEqual(decl, toGeminiDeclaration(def), `déclaration de ${decl.name}`);
+   }
+   for (const def of tools.filter((t) => t.exposeToModel)) {
+     assert.ok(declarations.some((d) => d.name === def.name), `${def.name} est exposé mais non déclaré`);
+diff -ruN a/desktop/tests/eyes.test.cjs b/desktop/tests/eyes.test.cjs
+--- a/desktop/tests/eyes.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/tests/eyes.test.cjs	2026-12-02 03:06:43.040261446 +0000
+@@ -0,0 +1,609 @@
++'use strict';
++
++/**
++ * Tests du module yeux (cahier V2.2, §5 et §10 « 1 : yeux »).
++ * Lancer :  node --test desktop/tests/eyes.test.cjs
++ *
++ * Critères visés :
++ *  1. aucune capture sans demande ;
++ *  2. chaque capture apparaît dans le journal ;
++ *  3. aucune image n'atteint les logs ni le disque ;
++ *  4. le partage s'arrête seul à la fin de la durée fixée, et la pastille reste visible tant qu'il dure.
++ */
++
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++
++const DESKTOP = path.join(__dirname, '..');
++const LIB = path.join(DESKTOP, 'lib');
++const { createEyes, DEFAULT_LIMITS } = require(path.join(LIB, 'eyes', 'share-controller.js'));
++const { computeGrayGridFromRGBA, computeDiff, GRID_SIZE } = require(path.join(LIB, 'eyes', 'frame-diff.js'));
++const { matchIntent, normalize, detectTextMode, INTENTS } = require(path.join(LIB, 'eyes', 'intents.js'));
++const { createEyesMachine, EyesStateError } = require(path.join(LIB, 'eyes', 'state-machine.js'));
++const { createBroker } = require(path.join(LIB, 'broker', 'broker.js'));
++const { createJournal } = require(path.join(LIB, 'broker', 'journal.js'));
++const { createDefaultTools } = require(path.join(LIB, 'broker', 'tools.js'));
++
++const silent = { warn() {}, error() {}, log() {} };
++const flush = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r)); };
++
++/* ----------------------------- horloge et minuteries ---------------------- */
++
++function makeClock(start = 1700000000000) {
++  let t = start;
++  const timers = new Map();
++  let nextId = 1;
++  return {
++    now: () => t,
++    setIntervalFn: (fn, ms) => { const id = nextId++; timers.set(id, { fn, ms, next: t + ms }); return id; },
++    clearIntervalFn: (id) => { timers.delete(id); },
++    timers,
++    async advance(ms) {
++      const end = t + ms;
++      for (;;) {
++        let due = null;
++        for (const [id, timer] of timers) if (timer.next <= end && (!due || timer.next < due.timer.next)) due = { id, timer };
++        if (!due) break;
++        t = due.timer.next;
++        due.timer.next += due.timer.ms;
++        due.timer.fn();
++        await flush();
++      }
++      t = end;
++      await flush();
++    }
++  };
++}
++
++/* ------------------------------- doublures ---------------------------------- */
++
++const grid = (value) => new Array(GRID_SIZE).fill(value);
++
++function makeWorld({ frames, journalFile, limits, voice = true, badgeFails = false } = {}) {
++  const clock = makeClock();
++  const world = {
++    clock,
++    voice,
++    captures: 0,
++    sent: [],
++    badge: { visible: false, events: [], timersAtHide: null, shown: 0 },
++    states: [],
++    visibleAtCapture: [],
++    frameQueue: frames || null,
++    captureImpl: null
++  };
++  const badge = {
++    show: ({ seconds }) => {
++      world.badge.shown += 1;
++      if (badgeFails) return false;
++      world.badge.visible = true;
++      world.badge.events.push(['show', seconds]);
++      return true;
++    },
++    update: ({ remainingMs }) => world.badge.events.push(['update', remainingMs]),
++    hide: () => {
++      world.badge.timersAtHide = clock.timers.size;
++      world.badge.visible = false;
++      world.badge.events.push(['hide']);
++    },
++    isVisible: () => world.badge.visible
++  };
++  const journal = createJournal({ file: journalFile || null, now: clock.now, logger: silent });
++  const eyes = createEyes({
++    captureFrame: async (opts) => {
++      world.captures += 1;
++      world.visibleAtCapture.push(world.badge.visible);
++      if (world.captureImpl) return world.captureImpl(world.captures, opts);
++      const n = world.captures;
++      const value = world.frameQueue ? world.frameQueue(n) : (n * 40) % 200; // l'écran change à chaque image
++      return { ok: true, jpegBase64: `MARKER-IMAGE-${n}-`.padEnd(400, 'QUJD'), grid: grid(value), width: 1280, height: 720, bytes: 90000 };
++    },
++    sendFrame: (data, mime) => { world.sent.push({ data, mime }); return true; },
++    hasSession: () => world.voice,
++    journal,
++    badge,
++    onState: (s) => world.states.push(s.state),
++    now: clock.now,
++    setIntervalFn: clock.setIntervalFn,
++    clearIntervalFn: clock.clearIntervalFn,
++    limits
++  });
++  return { ...world, world, eyes, journal, badge };
++}
++
++/* ------------------------------------------------------------------------ */
++/* Intentions vocales                                                         */
++/* ------------------------------------------------------------------------ */
++
++test('intents : « regarde mon écran » arme, « arrête de regarder » arrête, le reste ne fait rien', () => {
++  for (const phrase of ['Regarde mon écran', 'regarde mon écran !', 'Sarra, regarde mon écran s\'il te plaît', 'ouvre les yeux', 'Tu peux voir mon écran ?', 'partage mon écran', 'regarde mon ecrant']) {
++    const m = matchIntent(phrase);
++    assert.ok(m && m.intent === INTENTS.WATCH_START, `start : ${phrase}`);
++  }
++  for (const phrase of ['arrête de regarder', 'Arrête de regarder mon écran', 'ferme les yeux', 'ne regarde plus', 'stop le partage', 'arrete le partage stp']) {
++    const m = matchIntent(phrase);
++    assert.ok(m && m.intent === INTENTS.WATCH_STOP, `stop : ${phrase}`);
++  }
++  for (const phrase of ['bonjour Sarra', 'regarde la télé', 'quel temps fait-il', '', '   ', 'regarde']) {
++    assert.equal(matchIntent(phrase), null, `rien : « ${phrase} »`);
++  }
++  // Une phrase négative n'arme jamais le partage (au pire elle l'arrête, ce qui est sans risque).
++  for (const phrase of ['ne regarde pas mon écran', 'Sarra ne regarde surtout pas mon écran', 'tu ne peux pas voir mon écran', 'je ne veux pas que tu regardes mon écran', 'ne partage jamais mon écran', 'regarde mon écran sans rien dire']) {
++    const m = matchIntent(phrase);
++    assert.ok(!m || m.intent === INTENTS.WATCH_STOP, `jamais d'armement : « ${phrase} »`);
++  }
++  assert.equal(matchIntent('ne regarde pas mon écran').intent, INTENTS.WATCH_STOP);
++  assert.equal(matchIntent(undefined), null);
++  assert.equal(normalize("Qu'est-ce que tu vois ?"), 'quest ce que tu vois');
++  assert.equal(detectTextMode('Lis ce qui est écrit'), true);
++  assert.equal(detectTextMode('Que vois-tu ?'), false);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Différence entre deux images, machine d'états                              */
++/* ------------------------------------------------------------------------ */
++
++test('frame-diff : écran identique = 0, écran qui change = grand écart', () => {
++  const rgba = (v) => { const d = new Uint8Array(GRID_SIZE * 4); for (let i = 0; i < GRID_SIZE; i += 1) { d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = 255; } return d; };
++  const a = computeGrayGridFromRGBA(rgba(10));
++  const b = computeGrayGridFromRGBA(rgba(200));
++  assert.equal(a.length, GRID_SIZE);
++  assert.equal(computeDiff(a, a), 0);
++  assert.equal(computeDiff(a, b), 190);
++  assert.equal(computeDiff(a, [1, 2]), 0, 'grilles incompatibles : pas d\'alerte');
++  assert.equal(computeDiff(null, a), 0);
++});
++
++test('state-machine : transitions autorisées, une transition interdite lève une erreur', () => {
++  const m = createEyesMachine();
++  assert.equal(m.state, 'blind');
++  assert.equal(m.transition('arm'), 'arming');
++  assert.equal(m.transition('granted'), 'watching');
++  assert.equal(m.transition('analyze'), 'thinking');
++  assert.equal(m.transition('done'), 'watching');
++  assert.equal(m.transition('stop'), 'blind');
++  assert.throws(() => m.transition('granted'), EyesStateError);
++  assert.throws(() => m.transition('analyze'), /Transition interdite/);
++  assert.equal(m.transition('snapshot'), 'thinking');
++  assert.equal(m.transition('finish'), 'blind');
++  m.transition('arm');
++  assert.equal(m.transition('fail'), 'error');
++  assert.equal(m.transition('stop'), 'blind');
++  assert.equal(m.history().length >= 7, true);
++  const seen = [];
++  const off = m.onTransition((e) => seen.push(e.to));
++  m.onTransition(() => { throw new Error('un abonné en échec ne casse pas la machine'); });
++  m.transition('arm');
++  off();
++  m.transition('cancel');
++  assert.deepEqual(seen, ['arming']);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 1 : aucune capture sans demande                                    */
++/* ------------------------------------------------------------------------ */
++
++test('critère 1 : sans démarrage explicite, dix minutes passent sans aucune capture', async () => {
++  const w = makeWorld();
++  await w.clock.advance(10 * 60 * 1000);
++  assert.equal(w.world.captures, 0);
++  assert.equal(w.world.sent.length, 0);
++  assert.equal(w.world.badge.shown, 0);
++  assert.equal(w.clock.timers.size, 0, 'aucune minuterie en route');
++  assert.equal(w.eyes.status().state, 'blind');
++  assert.equal(w.eyes.isSharing(), false);
++});
++
++function brokerWith(w, { approve }) {
++  const calls = { approvals: [] };
++  const tools = createDefaultTools({
++    typeText: { typeIntoActiveField: async () => ({ ok: true }) },
++    screenVision: { analyzeCurrentScreen: async () => ({ ok: true, text: 'x' }) },
++    gemini: {},
++    shell: { openExternal: async () => {} },
++    getState: () => ({}),
++    eyes: w.eyes,
++    sleep: async () => {}
++  });
++  const broker = createBroker({
++    tools,
++    journal: w.journal,
++    requestApproval: async (req) => { calls.approvals.push(req); return approve(req); },
++    now: w.clock.now,
++    logger: silent
++  });
++  return { broker, calls };
++}
++
++test('critère 1 : le partage ne démarre que par l\'outil de niveau 2, après un clic', async () => {
++  const w = makeWorld();
++  const { broker, calls } = brokerWith(w, { approve: () => false });
++
++  // Refus de l'utilisateur : rien ne part.
++  const declined = await broker.request({ tool: 'share_screen', args: {} }, { source: 'voice' });
++  assert.equal(declined.status, 'declined');
++  // Appel direct sans jeton : refusé.
++  const direct = await broker.invoke({ tool: 'share_screen', args: { seconds: 30 }, source: 'live' });
++  assert.equal(direct.ok, false);
++  // Un jeton inventé : refusé.
++  assert.equal((await broker.invoke({ tool: 'share_screen', args: {}, token: 'f'.repeat(64) })).ok, false);
++  await w.clock.advance(60000);
++  assert.equal(w.world.captures, 0);
++  assert.equal(w.eyes.isSharing(), false);
++  assert.match(calls.approvals[0].note, /Gemini/);
++  assert.match(calls.approvals[0].note, /Aucune image n'est enregistrée/);
++  assert.match(calls.approvals[0].note, /Ctrl\+Maj\+X/);
++});
++
++test('critère 1 : après le clic, le partage démarre, avec la durée demandée et bornée', async () => {
++  const w = makeWorld();
++  const { broker } = brokerWith(w, { approve: () => true });
++  const res = await broker.request({ tool: 'share_screen', args: { seconds: 45 } }, { source: 'menu' });
++  assert.equal(res.ok, true);
++  assert.equal(w.eyes.isSharing(), true);
++  assert.deepEqual(w.world.badge.events[0], ['show', 45]);
++  // Hors bornes : l'appel est refusé par le schéma, pas corrigé en silence.
++  w.eyes.stopShare('test');
++  for (const seconds of [5, 500, 'dix']) {
++    const refused = await broker.request({ tool: 'share_screen', args: { seconds } }, { source: 'menu' });
++    assert.equal(refused.ok, false, `seconds=${seconds}`);
++  }
++  assert.equal(w.eyes.isSharing(), false);
++});
++
++test('partage : refus propres (pas de session vocale, pastille impossible, déjà en cours)', async () => {
++  const noVoice = makeWorld({ voice: false });
++  assert.match(noVoice.eyes.startShare({ seconds: 30 }).error, /conversation vocale/);
++  await noVoice.clock.advance(10000);
++  assert.equal(noVoice.world.captures, 0);
++
++  const noBadge = makeWorld({ badgeFails: true });
++  const res = noBadge.eyes.startShare({ seconds: 30 });
++  assert.equal(res.ok, false);
++  assert.match(res.error, /pastille/);
++  await noBadge.clock.advance(10000);
++  assert.equal(noBadge.world.captures, 0, 'pas de pastille, pas de capture');
++  assert.equal(noBadge.eyes.status().state, 'blind');
++  assert.equal(noBadge.clock.timers.size, 0);
++
++  const w = makeWorld();
++  assert.equal(w.eyes.startShare({ seconds: 30 }).ok, true);
++  assert.match(w.eyes.startShare({ seconds: 30 }).error, /déjà en cours/);
++  w.eyes.stopShare('fin');
++});
++
++test('durée : 60 s par défaut, au minimum 10 s, au maximum 120 s', async () => {
++  for (const [asked, expected] of [[undefined, 60], [1, 10], [9999, 120], [75, 75], [Number.NaN, 60]]) {
++    const w = makeWorld();
++    const res = w.eyes.startShare({ seconds: asked });
++    assert.equal(res.seconds, expected, `demandé ${asked}`);
++    w.eyes.stopShare('fin');
++  }
++  assert.equal(DEFAULT_LIMITS.maxSeconds, 120);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 4 : arrêt automatique, pastille visible pendant tout le partage    */
++/* ------------------------------------------------------------------------ */
++
++test('critère 4 : le partage s\'arrête seul à la fin de la durée, la pastille reste visible jusque-là', async () => {
++  const w = makeWorld();
++  assert.equal(w.eyes.startShare({ seconds: 20 }).ok, true);
++  await w.clock.advance(19000);
++  assert.equal(w.eyes.isSharing(), true, 'encore en cours à 19 s');
++  assert.equal(w.world.badge.visible, true);
++  assert.ok(w.world.captures >= 9, `captures régulières (${w.world.captures})`);
++
++  await w.clock.advance(1000);
++  assert.equal(w.eyes.isSharing(), false, 'arrêt automatique à 20 s');
++  assert.equal(w.eyes.status().state, 'blind');
++
++  // La pastille est visible à chaque capture, et retirée seulement après l'arrêt des minuteries.
++  assert.ok(w.world.visibleAtCapture.every(Boolean), 'pastille visible à chaque capture');
++  assert.equal(w.world.badge.timersAtHide, 0, 'la capture était déjà coupée quand la pastille est retirée');
++  assert.deepEqual(w.world.badge.events.at(-1), ['hide']);
++  assert.equal(w.world.badge.events.filter((e) => e[0] === 'hide').length, 1);
++
++  const capturesAtEnd = w.world.captures;
++  const sentAtEnd = w.world.sent.length;
++  await w.clock.advance(120000);
++  assert.equal(w.world.captures, capturesAtEnd, 'aucune capture après la fin');
++  assert.equal(w.world.sent.length, sentAtEnd, 'aucune image envoyée après la fin');
++});
++
++test('critère 4 : le temps restant est donné à la pastille chaque seconde', async () => {
++  const w = makeWorld();
++  w.eyes.startShare({ seconds: 10 });
++  await w.clock.advance(3000);
++  const updates = w.world.badge.events.filter((e) => e[0] === 'update').map((e) => e[1]);
++  assert.deepEqual(updates, [9000, 8000, 7000]);
++  w.eyes.stopShare('fin');
++});
++
++test('critère 4 : si la pastille disparaît, le partage s\'arrête et plus rien ne part', async () => {
++  const w = makeWorld();
++  w.eyes.startShare({ seconds: 60 });
++  await w.clock.advance(4000);
++  const sentBefore = w.world.sent.length;
++  w.world.badge.visible = false; // l'utilisateur ferme la pastille (Alt+F4)
++  await w.clock.advance(5000);
++  assert.equal(w.eyes.isSharing(), false);
++  assert.equal(w.world.sent.length, sentBefore, 'aucune image après la disparition de la pastille');
++  assert.match(w.journal.tail(1)[0], /pastille fermée/);
++});
++
++test('critère 4 : la pastille est contrôlée à chaque seconde, et encore juste avant chaque envoi', async () => {
++  // (a) À chaque tick : la pastille disparaît entre deux captures, l'arrêt suit dès la seconde suivante.
++  const a = makeWorld();
++  a.eyes.startShare({ seconds: 60 });
++  await a.clock.advance(2000); // dernière capture à t+2 s, la prochaine à t+4 s
++  a.world.badge.visible = false;
++  await a.clock.advance(1000); // un seul tick, aucune capture due
++  assert.equal(a.eyes.isSharing(), false, 'arrêt au tick suivant, sans attendre la capture suivante');
++
++  // (b) Juste avant l'envoi : la pastille disparaît PENDANT la capture, l'image part-elle ? Non.
++  const b = makeWorld();
++  let release;
++  b.world.captureImpl = () => new Promise((resolve) => { release = () => resolve({ ok: true, jpegBase64: 'MARKER-LATE'.padEnd(300, 'A'), grid: grid(120), width: 1, height: 1, bytes: 1 }); });
++  b.eyes.startShare({ seconds: 60 });
++  await flush();
++  b.world.badge.visible = false; // fermée pendant que la capture est en vol
++  release();
++  await flush();
++  assert.equal(b.world.sent.length, 0, 'aucune image envoyée sans pastille visible');
++  assert.equal(b.eyes.isSharing(), false);
++  assert.match(b.journal.tail(1)[0], /pastille fermée/);
++});
++
++test('arrêt : session vocale fermée, arrêt manuel, arrêt d\'urgence — la capture en vol est jetée', async () => {
++  const w = makeWorld();
++  w.eyes.startShare({ seconds: 60 });
++  await w.clock.advance(2000);
++  w.world.voice = false;
++  await w.clock.advance(1000);
++  assert.equal(w.eyes.isSharing(), false);
++  assert.match(w.journal.tail(1)[0], /session vocale fermée/);
++
++  // Capture en vol au moment de l'arrêt : l'image est jetée, rien n'est envoyé.
++  const slow = makeWorld();
++  let release;
++  slow.world.captureImpl = () => new Promise((resolve) => { release = () => resolve({ ok: true, jpegBase64: 'MARKER-LATE'.padEnd(300, 'A'), grid: grid(99), width: 1, height: 1, bytes: 1 }); });
++  slow.eyes.startShare({ seconds: 60 });
++  await flush();
++  const res = slow.eyes.stopShare('arrêt d\'urgence');
++  assert.equal(res.wasSharing, true);
++  release();
++  await flush();
++  assert.equal(slow.world.sent.length, 0, 'l\'image arrivée après l\'arrêt n\'est pas envoyée');
++  assert.match(slow.journal.tail(1)[0], /capture jetée \| arrêt pendant la capture/, 'la capture jetée reste au journal');
++  assert.equal(slow.eyes.stopShare('encore').wasSharing, false, 'arrêt répété sans effet');
++});
++
++test('arrêt : erreurs de capture ou d\'envoi répétées', async () => {
++  const failing = makeWorld();
++  failing.world.captureImpl = async () => ({ ok: false, error: 'écran verrouillé' });
++  failing.eyes.startShare({ seconds: 60 });
++  await failing.clock.advance(30000);
++  assert.equal(failing.eyes.isSharing(), false);
++  assert.match(failing.journal.tail(1)[0], /erreurs de capture répétées/);
++
++  const w = makeWorld();
++  const noSend = createEyes({
++    captureFrame: async () => ({ ok: true, jpegBase64: 'X'.repeat(200), grid: grid(Math.random() * 255), width: 1, height: 1, bytes: 1 }),
++    sendFrame: () => false,
++    hasSession: () => true,
++    journal: w.journal,
++    badge: { show: () => true, hide() {}, isVisible: () => true },
++    now: w.clock.now,
++    setIntervalFn: w.clock.setIntervalFn,
++    clearIntervalFn: w.clock.clearIntervalFn
++  });
++  noSend.startShare({ seconds: 60 });
++  await w.clock.advance(20000);
++  assert.equal(noSend.isSharing(), false);
++  assert.match(w.journal.tail(1)[0], /envoi impossible/);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Échantillonnage                                                            */
++/* ------------------------------------------------------------------------ */
++
++test('échantillonnage : première image envoyée, écran inchangé ignoré, changement envoyé', async () => {
++  // Écran stable pendant 6 captures, puis il change.
++  const w = makeWorld({ frames: (n) => (n <= 6 ? 50 : 200) });
++  w.eyes.startShare({ seconds: 60 });
++  await w.clock.advance(15000);
++  const sentCaptures = w.world.sent.map((s) => Number(s.data.match(/MARKER-IMAGE-(\d+)-/)[1]));
++  assert.deepEqual(sentCaptures.slice(0, 2), [1, 7], 'image n°1 puis le premier changement (n°7)');
++  assert.ok(w.world.captures > sentCaptures.length, 'des captures ont été ignorées');
++  assert.ok(w.world.sent.every((s) => s.mime === 'image/jpeg'));
++  w.eyes.stopShare('fin');
++});
++
++test('échantillonnage : au plus 30 images par minute', async () => {
++  const w = makeWorld({ limits: { intervalMs: 1000 } }); // une capture par seconde, l'écran change à chaque fois
++  w.eyes.startShare({ seconds: 120 });
++  await w.clock.advance(59000);
++  assert.ok(w.world.sent.length <= 30, `envoyées : ${w.world.sent.length}`);
++  assert.equal(w.world.sent.length, 30);
++  assert.match(w.journal.tail(1)[0], /limite de 30 images par minute/);
++  w.eyes.stopShare('fin');
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 2 : chaque capture apparaît dans le journal                        */
++/* ------------------------------------------------------------------------ */
++
++test('critère 2 : une ligne de journal par capture, envoyée ou ignorée', async () => {
++  const w = makeWorld({ frames: (n) => (n % 3 === 0 ? 220 : 40) });
++  w.eyes.startShare({ seconds: 30 });
++  await w.clock.advance(30000);
++  const lines = w.journal.tail(300);
++  const captureLines = lines.filter((l) => /capture (envoyée|ignorée|échouée|non envoyée)/.test(l));
++  assert.equal(captureLines.length, w.world.captures, 'une ligne par capture');
++  assert.ok(captureLines.some((l) => l.includes('capture envoyée')));
++  assert.ok(captureLines.some((l) => l.includes('capture ignorée')));
++  assert.match(lines[0], /\| partage_écran \| démarré \| 30 s/);
++  assert.match(lines.at(-1), /terminé \| durée atteinte · \d+ envoyée\(s\)/);
++  assert.ok(lines.every((l) => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| N2 \| /.test(l)));
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 3 : aucune image dans les logs ni sur le disque                    */
++/* ------------------------------------------------------------------------ */
++
++test('critère 3 : pendant tout un partage, aucune image dans la console, la sortie, le journal ni sur le disque', async () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sarra-eyes-'));
++  const recorded = { console: [], stdio: [], fsWrites: [] };
++  const restore = [];
++  try {
++    for (const method of ['log', 'info', 'warn', 'error', 'debug']) {
++      const original = console[method];
++      console[method] = (...args) => recorded.console.push(args.map(String).join(' '));
++      restore.push(() => { console[method] = original; });
++    }
++    for (const stream of [process.stdout, process.stderr]) {
++      const original = stream.write;
++      stream.write = function spy(chunk, ...rest) { recorded.stdio.push(String(chunk)); return original.call(this, chunk, ...rest); };
++      restore.push(() => { stream.write = original; });
++    }
++    for (const name of ['writeFileSync', 'appendFileSync', 'writeFile', 'appendFile', 'createWriteStream', 'writeSync', 'write']) {
++      const original = fs[name];
++      if (typeof original !== 'function') continue;
++      fs[name] = function spy(...args) { recorded.fsWrites.push(args.map((a) => (Buffer.isBuffer(a) ? a.toString('latin1') : String(a))).join('|')); return original.apply(this, args); };
++      restore.push(() => { fs[name] = original; });
++    }
++    for (const name of ['writeFile', 'appendFile']) {
++      const original = fs.promises[name];
++      fs.promises[name] = async function spy(...args) { recorded.fsWrites.push(args.map(String).join('|')); return original.apply(this, args); };
++      restore.push(() => { fs.promises[name] = original; });
++    }
++
++    const journalFile = path.join(dir, 'journal', 'sarra-journal.log');
++    const w = makeWorld({ journalFile });
++    w.eyes.startShare({ seconds: 20 });
++    await w.clock.advance(25000);
++    assert.equal(w.eyes.isSharing(), false);
++    assert.ok(w.world.sent.length >= 5, 'des images ont bien été envoyées (témoin positif)');
++    assert.ok(w.world.sent[0].data.startsWith('MARKER-IMAGE-1-'));
++
++    while (restore.length) restore.pop()();
++
++    const everything = [...recorded.console, ...recorded.stdio, ...recorded.fsWrites].join('\n');
++    assert.ok(!/MARKER-IMAGE/.test(everything), 'aucune image dans la console, la sortie ou une écriture disque');
++    assert.ok(!/QUJDQUJD/.test(everything), 'aucun bloc base64 en clair');
++    assert.ok(!/data:image/i.test(everything));
++    assert.ok(recorded.fsWrites.some((w2) => /capture envoyée/.test(w2)), 'le journal est bien écrit sur le disque (témoin positif)');
++
++    const onDisk = fs.readFileSync(journalFile, 'utf8');
++    assert.ok(!/MARKER-IMAGE|QUJDQUJD/.test(onDisk), 'journal sur disque sans image');
++    assert.ok(!/MARKER-IMAGE|QUJDQUJD/.test(w.journal.tail(500).join('\n')), 'journal en mémoire sans image');
++    const leftovers = fs.readdirSync(dir, { recursive: true });
++    assert.deepEqual(leftovers.map(String).sort(), ['journal', path.join('journal', 'sarra-journal.log')].sort(), 'rien d\'autre sur le disque');
++  } finally {
++    while (restore.length) restore.pop()();
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('critère 3 : le code du partage n\'écrit jamais lui-même (ni fs, ni console, ni processus)', () => {
++  for (const file of ['share-controller.js', 'frame-diff.js', 'state-machine.js', 'intents.js']) {
++    const source = fs.readFileSync(path.join(LIB, 'eyes', file), 'utf8');
++    assert.ok(!/require\(['"](fs|child_process|net|http|https|electron)['"]\)/.test(source), `${file} : aucun module d'écriture ou réseau`);
++    assert.ok(!/\bconsole\./.test(source), `${file} : pas de console`);
++    assert.ok(!/localStorage|indexedDB|writeFile|appendFile|createWriteStream/.test(source), `${file} : pas de stockage`);
++  }
++  const vision = fs.readFileSync(path.join(LIB, 'screen-vision.js'), 'utf8');
++  const fnStart = vision.indexOf('async function captureFrameForShare');
++  const fnBody = vision.slice(fnStart, vision.indexOf('/**', fnStart));
++  assert.ok(!/writeFile|appendFile|console\.|lastCapture\s*=/.test(fnBody), 'la capture du partage ne touche ni au disque, ni à la console, ni au cache');
++});
++
++/* ------------------------------------------------------------------------ */
++/* Outils et branchement                                                      */
++/* ------------------------------------------------------------------------ */
++
++test('outils : stop_screen_share (niveau 1) arrête le partage ; see_screen refuse pendant un partage', async () => {
++  const w = makeWorld();
++  const { broker, calls } = brokerWith(w, { approve: () => true });
++  await broker.request({ tool: 'share_screen', args: { seconds: 30 } }, { source: 'menu' });
++  assert.equal(w.eyes.isSharing(), true);
++
++  const look = await broker.request({ tool: 'see_screen', args: { question: 'Que vois-tu ?' } }, { source: 'live' });
++  assert.equal(look.ok, false);
++  assert.match(look.error, /partage d'écran est déjà actif/);
++  assert.equal(calls.approvals.length, 1, 'aucune boîte pour le coup d\'œil pendant le partage');
++
++  const again = await broker.request({ tool: 'share_screen', args: {} }, { source: 'voice' });
++  assert.equal(again.ok, false);
++  assert.match(again.error, /déjà en cours/);
++
++  const stop = await broker.request({ tool: 'stop_screen_share', args: {} }, { source: 'live' });
++  assert.equal(stop.ok, true);
++  assert.equal(calls.approvals.length, 1, 'arrêter ne demande aucun clic');
++  assert.deepEqual(broker.forModel(stop), { wasSharing: true, ok: true, status: 'done' });
++  assert.equal(w.eyes.isSharing(), false);
++  assert.equal((await broker.request({ tool: 'stop_screen_share', args: {} }, { source: 'live' })).ok, true, 'arrêt sans partage : sans effet');
++});
++
++test('outils : le modèle ne peut pas démarrer de partage (share_screen n\'est pas exposé)', () => {
++  const tools = createDefaultTools({ getState: () => ({}) });
++  const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
++  assert.equal(byName.share_screen.exposeToModel, false);
++  assert.equal(byName.share_screen.level, 2);
++  assert.equal(byName.stop_screen_share.exposeToModel, true);
++  assert.equal(byName.stop_screen_share.level, 1);
++  assert.equal(byName.see_screen.level, 2);
++  const { buildSetup } = require(path.join(DESKTOP, 'live.js'));
++  const names = buildSetup({ model: 'm', voice: 'v', instruction: 'i' }).tools.flatMap((t) => t.functionDeclarations.map((d) => d.name));
++  assert.ok(!names.includes('share_screen'));
++  assert.ok(names.includes('stop_screen_share'));
++});
++
++test('main.js : voix, menu et raccourci n\'arment que la confirmation ; aucun canal vidéo pour l\'interface', () => {
++  const main = fs.readFileSync(path.join(DESKTOP, 'main.js'), 'utf8');
++  const preload = fs.readFileSync(path.join(DESKTOP, 'preload.js'), 'utf8');
++  assert.match(main, /handleEyesIntent\(matchEyesIntent\(liveEvent\.text\)\)/);
++  assert.match(main, /tool: 'share_screen', args: \{\} \}, \{ source: 'voice' \}/);
++  assert.match(main, /SHORTCUT_EYES = 'CommandOrControl\+Shift\+E'/);
++  assert.match(main, /register\(SHORTCUT_EYES, \(\) => toggleEyes\('shortcut'\), 'eyes'\)/);
++  assert.match(main, /Partager l’écran avec Sarra…/);
++  assert.match(main, /broker\.onStop\(\(\) => eyesRef\.stopShare/);
++  assert.equal((main.match(/liveManager\.sendVideo\(/g) || []).length, 1, 'une seule voie vers la vidéo : le partage');
++  assert.ok(!/live:video/.test(main) && !/live:video/.test(preload), 'pas de canal IPC pour pousser des images');
++  assert.ok(!/sendVideo/.test(preload));
++  assert.match(main, /activeLiveSessionId = null;\s*eyesRef\.stopShare\('session vocale fermée'\)/);
++  assert.match(preload, /'eyes:state'/);
++  assert.match(main, /ipcMain\.handle\('eyes:start'[\s\S]*?broker\.request\(\{ tool: 'share_screen'/);
++});
++
++test('pastille : page sans réseau, texte sans innerHTML, pont minimal, fenêtre isolée', () => {
++  const html = fs.readFileSync(path.join(DESKTOP, 'eyes-badge.html'), 'utf8');
++  const preload = fs.readFileSync(path.join(DESKTOP, 'eyes-badge-preload.js'), 'utf8');
++  const badge = fs.readFileSync(path.join(DESKTOP, 'eyes-badge.js'), 'utf8');
++  assert.ok(!/https?:\/\//.test(html), 'aucune ressource distante');
++  assert.match(html, /default-src 'none'/);
++  assert.ok(!/innerHTML|eval\(|document\.write/.test(html));
++  assert.match(html, /Sarra voit votre écran/);
++  assert.match(html, /Arrêter/);
++  assert.deepEqual([...preload.matchAll(/^\s{2}(\w+):/gm)].map((m) => m[1]), ['stop', 'onTick']);
++  assert.match(badge, /sandbox: true/);
++  assert.match(badge, /devTools: false/);
++  assert.match(badge, /contextIsolation: true/);
++  assert.match(badge, /alwaysOnTop: true/);
++  assert.match(badge, /event\.sender === win\.webContents/, 'seule la pastille peut demander l\'arrêt');
++  assert.match(badge, /showInactive\(\)/);
++});
++
++test('instruction Live : explique les yeux sans promettre ce que Sarra ne peut pas faire', () => {
++  const { composeLiveInstruction } = require(path.join(LIB, 'live-instruction.js'));
++  const text = composeLiveInstruction({ state: { avatarName: 'Sarra', userName: 'Test' } });
++  assert.match(text, /see_screen/);
++  assert.match(text, /stop_screen_share/);
++  assert.match(text, /Ctrl\+Maj\+E/);
++  assert.match(text, /tu ne peux pas le démarrer toi-même/);
++  assert.ok(!/pressEnter/.test(text));
++});

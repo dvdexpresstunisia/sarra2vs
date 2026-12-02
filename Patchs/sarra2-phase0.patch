@@ -1,0 +1,1169 @@
+diff -ruN a/desktop/lib/gemini.js b/desktop/lib/gemini.js
+--- a/desktop/lib/gemini.js	2026-12-02 02:29:46.816868260 +0000
++++ b/desktop/lib/gemini.js	2026-12-02 02:29:46.818953001 +0000
+@@ -369,11 +369,12 @@
+     }
+   };
+ 
+-  const url = `${DEFAULT_ENDPOINT}/${encodeURIComponent(model)}:generateContent?key=${apiKey}`;
++  // La clé voyage dans un en-tête, jamais dans l'URL (qui finit dans les journaux et les messages d'erreur).
++  const url = `${DEFAULT_ENDPOINT}/${encodeURIComponent(model)}:generateContent`;
+ 
+   const response = await fetch(url, {
+     method: 'POST',
+-    headers: { 'Content-Type': 'application/json' },
++    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+     body: JSON.stringify(body)
+   });
+ 
+diff -ruN a/desktop/lib/live-instruction.js b/desktop/lib/live-instruction.js
+--- a/desktop/lib/live-instruction.js	2026-12-02 02:29:46.817115645 +0000
++++ b/desktop/lib/live-instruction.js	2026-12-02 02:29:46.819028759 +0000
+@@ -73,7 +73,7 @@
+   }
+ 
+   blocks.push(
+-    "Outil de saisie clavier actif : quand l'utilisateur te demande d'écrire, taper ou dicter un texte dans le champ où se trouve son curseur, appelle l'outil `type_text` avec le texte exact à insérer (et `pressEnter: true` uniquement s'il demande de valider/envoyer)."
++    "Outil de saisie clavier actif : quand l'utilisateur te demande d'écrire, taper ou dicter un texte dans le champ où se trouve son curseur, appelle l'outil `type_text` avec le texte exact à insérer. L'utilisateur doit confirmer dans une boîte de dialogue, et tu ne peux pas appuyer sur Entrée : dis-lui de valider lui-même. Si la saisie est refusée, n'insiste pas."
+   );
+ 
+   const avatarName = clean(state.avatarName, 80);
+diff -ruN a/desktop/lib/screen-vision.js b/desktop/lib/screen-vision.js
+--- a/desktop/lib/screen-vision.js	2026-12-02 02:29:46.817213904 +0000
++++ b/desktop/lib/screen-vision.js	2026-12-02 02:29:46.819049787 +0000
+@@ -9,7 +9,9 @@
+ 
+ const { desktopCapturer, screen } = require('electron');
+ 
+-let enabled = true;
++// Désactivée par défaut : aucune capture automatique. La vision se déclenche à la demande
++// (outil `see_screen`, IPC `screen:analyze`) ou par `includeScreen: true` sur un message.
++let enabled = false;
+ let lastCapture = null;
+ const CACHE_TTL_MS = 3000;
+ 
+diff -ruN a/desktop/lib/state-store.js b/desktop/lib/state-store.js
+--- a/desktop/lib/state-store.js	2026-12-02 02:29:46.817033759 +0000
++++ b/desktop/lib/state-store.js	2026-12-02 02:29:46.819008293 +0000
+@@ -14,6 +14,8 @@
+ const path = require('path');
+ 
+ const SCHEMA_VERSION = 1;
++const SECRET_FIELDS = ['geminiApiKey', 'unifiedApiKey'];
++const SECRET_PREFIX = 'enc:v1:';
+ const MAX_STORED_MESSAGES = 400; // borne mémoire disque (200 échanges)
+ const DEFAULT_CONTEXT_EXCHANGES = 10;
+ 
+@@ -214,11 +216,16 @@
+    * @param {string} opts.dir          Dossier contenant state.json (ex: desktop/)
+    * @param {string} [opts.fallbackDir] Dossier d'écriture de secours (ex: app.getPath('userData'))
+    * @param {object} [opts.logger]
++   * @param {{isAvailable:()=>boolean, encrypt:(s:string)=>string, decrypt:(s:string)=>string}} [opts.secretCodec]
++   *        Chiffrement des clés API dans state.json (Electron : `safeStorage`). Sans codec,
++   *        comportement historique (texte clair) : réservé aux tests et aux scripts hors Electron.
+    */
+   constructor(opts = {}) {
+     this.dir = opts.dir || process.cwd();
+     this.fallbackDir = opts.fallbackDir || null;
+     this.logger = opts.logger || console;
++    this.secretCodec = opts.secretCodec || null;
++    this._warnedNoCrypto = false;
+     this.state = defaultState();
+     this._filePath = path.join(this.dir, 'state.json');
+     this._saveChain = Promise.resolve();
+@@ -256,7 +263,7 @@
+       }
+     }
+ 
+-    this.state = normalizeState(raw);
++    this.state = normalizeState(this._decryptSecrets(raw));
+     this.loaded = true;
+     this.saveNow().catch((err) => this.logger.error(`[state] écriture initiale échouée : ${err.message}`));
+     return this.state;
+@@ -272,7 +279,7 @@
+ 
+   _writeAtomic() {
+     this.state.updatedAt = new Date().toISOString();
+-    const payload = `${JSON.stringify(this.state, null, 2)}\n`;
++    const payload = `${JSON.stringify(this._serializable(), null, 2)}\n`;
+     const targets = [];
+     if (this._filePath) targets.push(this._filePath);
+     if (this.fallbackDir) {
+@@ -297,6 +304,46 @@
+     if (lastError) throw lastError;
+   }
+ 
++  /** Déchiffre les clés lues sur disque. Une valeur sans préfixe est un ancien texte clair : elle sera rechiffrée à l'écriture suivante. */
++  _decryptSecrets(raw) {
++    if (!raw || typeof raw !== 'object') return raw;
++    const out = Object.assign({}, raw);
++    for (const field of SECRET_FIELDS) {
++      const value = out[field];
++      if (typeof value !== 'string' || !value.startsWith(SECRET_PREFIX)) continue;
++      try {
++        if (!this.secretCodec || !this.secretCodec.isAvailable()) throw new Error('chiffrement indisponible');
++        out[field] = this.secretCodec.decrypt(value.slice(SECRET_PREFIX.length));
++      } catch (err) {
++        out[field] = '';
++        this.logger.warn(`[state] ${field} illisible (${err.message}) : à ressaisir dans les réglages.`);
++      }
++    }
++    return out;
++  }
++
++  /** Copie de l'état prête à écrire : les clés sont chiffrées, ou absentes si le chiffrement est indisponible. */
++  _serializable() {
++    if (!this.secretCodec) return this.state;
++    const out = Object.assign({}, this.state);
++    for (const field of SECRET_FIELDS) {
++      const value = String(out[field] || '');
++      if (!value) continue;
++      let encrypted = null;
++      try {
++        if (this.secretCodec.isAvailable()) encrypted = SECRET_PREFIX + this.secretCodec.encrypt(value);
++      } catch (_) {
++        encrypted = null;
++      }
++      if (encrypted === null && !this._warnedNoCrypto) {
++        this._warnedNoCrypto = true;
++        this.logger.warn('[state] chiffrement indisponible : les clés restent en mémoire et ne sont pas écrites sur disque.');
++      }
++      out[field] = encrypted === null ? '' : encrypted;
++    }
++    return out;
++  }
++
+   /** Fusion + normalisation + sauvegarde planifiée (regroupée sur la microtask). */
+   patch(patch, { persist = true } = {}) {
+     this.state = normalizeState(mergeDeep(this.state, patch));
+@@ -343,12 +390,16 @@
+   redacted() {
+     const copy = JSON.parse(JSON.stringify(this.state));
+     copy.geminiApiKey = copy.geminiApiKey ? '***' : '';
++    copy.unifiedApiKey = copy.unifiedApiKey ? '***' : '';
+     copy.hasApiKey = Boolean(this.state.geminiApiKey);
++    copy.hasUnifiedKey = Boolean(this.state.unifiedApiKey);
+     return copy;
+   }
+ }
+ 
+ module.exports = {
++  SECRET_FIELDS,
++  SECRET_PREFIX,
+   SCHEMA_VERSION,
+   MAX_STORED_MESSAGES,
+   DEFAULT_CONTEXT_EXCHANGES,
+diff -ruN a/desktop/lib/static-guard.js b/desktop/lib/static-guard.js
+--- a/desktop/lib/static-guard.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/static-guard.js	2026-12-02 02:29:46.819057822 +0000
+@@ -0,0 +1,84 @@
++'use strict';
++
++/**
++ * static-guard.js — résolution sûre des chemins du serveur statique local.
++ *
++ * Remplace l'ancien test `DENY.has(pathname)` fait AVANT `path.normalize`,
++ * contournable par `/desktop//state.json`, `/Desktop/State.json` (NTFS ignore
++ * la casse) ou `/desktop/state.json.` (Windows ignore les points finaux).
++ *
++ * Ici, le chemin est d'abord découpé et nettoyé, puis comparé en minuscules.
++ * Aucune dépendance : testable avec `node --test` hors Electron.
++ */
++
++const path = require('path');
++
++const DENIED_BASENAMES = new Set([
++  '.secret',
++  'keys.json',
++  'appkeys.json',
++  'usage.json',
++  '.local-token'
++]);
++
++/**
++ * @param {string} relPosix chemin relatif à la racine, séparé par « / »
++ * @returns {boolean} true si le fichier ne doit jamais être servi
++ */
++function isDeniedRelative(relPosix) {
++  const parts = String(relPosix || '').toLowerCase().split('/').filter(Boolean);
++  if (!parts.length) return false;
++
++  if (parts.includes('.git')) return true;
++
++  for (let i = 0; i < parts.length - 1; i += 1) {
++    if (parts[i] === 'free-voice-api' && parts[i + 1] === 'data') return true;
++  }
++
++  const base = parts[parts.length - 1];
++  if (base.startsWith('.env')) return true;           // .env, .env.development…
++  if (base.startsWith('state.json')) return true;     // state.json et ses copies .tmp-/.corrupt-
++  if (base.endsWith('.log') || base.includes('.log.')) return true;
++  if (DENIED_BASENAMES.has(base)) return true;
++  return false;
++}
++
++/**
++ * @param {string} root      racine servie (chemin absolu)
++ * @param {string} rawPath   `URL.pathname` brut (encore encodé)
++ * @returns {{ ok: true, filePath: string, rel: string } | { ok: false, status: number }}
++ */
++function resolveStaticPath(root, rawPath) {
++  let decoded;
++  try {
++    decoded = decodeURIComponent(String(rawPath || ''));
++  } catch (_) {
++    return { ok: false, status: 400 };
++  }
++
++  // NUL, antislash (séparateur Windows) et « : » (flux NTFS `fichier::$DATA`).
++  if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes(':')) {
++    return { ok: false, status: 403 };
++  }
++
++  const clean = [];
++  for (const segment of decoded.split('/')) {
++    if (segment === '' || segment === '.') continue;
++    if (segment === '..') return { ok: false, status: 403 };
++    // Windows ignore les points et espaces finaux : `state.json.` == `state.json`.
++    if (/[. ]$/.test(segment)) return { ok: false, status: 403 };
++    clean.push(segment);
++  }
++
++  const rel = clean.join('/');
++  if (isDeniedRelative(rel)) return { ok: false, status: 403 };
++
++  const filePath = path.join(root, ...clean);
++  const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
++  if (filePath !== root && !filePath.startsWith(rootWithSep)) {
++    return { ok: false, status: 403 };
++  }
++  return { ok: true, filePath, rel };
++}
++
++module.exports = { isDeniedRelative, resolveStaticPath };
+diff -ruN a/desktop/lib/typing-guard.js b/desktop/lib/typing-guard.js
+--- a/desktop/lib/typing-guard.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/typing-guard.js	2026-12-02 02:29:46.819065682 +0000
+@@ -0,0 +1,62 @@
++'use strict';
++
++/**
++ * typing-guard.js — toute saisie dans une autre application passe par ici.
++ *
++ * Règles (phase 0 du cahier des charges V2.2, outil de niveau 2) :
++ *  - la confirmation vient du processus principal (boîte de dialogue native),
++ *    jamais du modèle ni d'un « oui » prononcé ;
++ *  - jamais de touche Entrée envoyée (le paramètre `pressEnter` n'existe plus) ;
++ *  - une seule confirmation à la fois : un modèle qui enchaîne les appels ne
++ *    peut pas noyer l'utilisateur sous les boîtes de dialogue.
++ *
++ * Aucune dépendance : `confirm`, `typeText` et `sleep` sont injectés.
++ */
++
++const MAX_CHARS = 5000;
++const DEFAULT_SETTLE_MS = 250;
++
++function createTypingGuard({ confirm, typeText, settleMs = DEFAULT_SETTLE_MS, sleep } = {}) {
++  if (typeof confirm !== 'function') throw new TypeError('createTypingGuard: confirm est requis');
++  if (!typeText || typeof typeText.typeIntoActiveField !== 'function') {
++    throw new TypeError('createTypingGuard: typeText.typeIntoActiveField est requis');
++  }
++  const wait = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
++  let pending = false;
++
++  /**
++   * @param {string} text
++   * @param {{ source?: 'live' | 'chat' | 'ipc' }} [opts]
++   */
++  async function guardedType(text, { source = 'ipc' } = {}) {
++    const value = String(text == null ? '' : text);
++    if (!value.trim()) return { ok: false, error: 'Texte vide.' };
++    if (value.length > MAX_CHARS) {
++      return { ok: false, error: `Texte trop long (${MAX_CHARS} caractères max).` };
++    }
++    if (pending) {
++      return { ok: false, busy: true, error: 'Une confirmation de saisie est déjà en attente.' };
++    }
++
++    pending = true;
++    let accepted = false;
++    try {
++      accepted = (await confirm({ text: value, source })) === true;
++    } catch (_) {
++      accepted = false;
++    } finally {
++      pending = false;
++    }
++    if (!accepted) {
++      return { ok: false, declined: true, error: "Saisie refusée par l'utilisateur." };
++    }
++
++    // Laisse Windows rendre le focus à la fenêtre qui était active avant la boîte.
++    await wait(settleMs);
++    return typeText.typeIntoActiveField(value, { pressEnter: false });
++  }
++
++  return { guardedType };
++}
++
++module.exports = { createTypingGuard, MAX_CHARS };
+diff -ruN a/desktop/lib/unified-api.js b/desktop/lib/unified-api.js
+--- a/desktop/lib/unified-api.js	2026-12-02 02:29:46.816963196 +0000
++++ b/desktop/lib/unified-api.js	2026-12-02 02:29:46.818970031 +0000
+@@ -8,6 +8,10 @@
+  * - Raisonnement (Chat) : `POST /v1/chat/completions` (format OpenAI standard)
+  */
+ 
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++
+ const DEFAULT_UNIFIED_URL = 'http://127.0.0.1:3000';
+ 
+ function normalizeBaseUrl(url) {
+@@ -15,6 +19,33 @@
+   return (raw || DEFAULT_UNIFIED_URL).replace(/\/+$/, '');
+ }
+ 
++/** Dossier de données du routeur : même règle que free-voice-api/lib/store.js. */
++function routerDataDir(env = process.env, platform = process.platform, home = os.homedir()) {
++  if (env.FVA_DATA_DIR) return env.FVA_DATA_DIR;
++  if (platform === 'win32' && env.APPDATA) return path.join(env.APPDATA, 'Sarra-Free-Voice-API');
++  return path.join(home, '.sarra-free-voice-api');
++}
++
++/** Jeton local créé par le routeur (protège /api/auto-key). Chaîne vide s'il n'existe pas encore. */
++function readRouterLocalToken(dir = routerDataDir()) {
++  try {
++    const value = fs.readFileSync(path.join(dir, '.local-token'), 'utf8').trim();
++    return /^[a-f0-9]{64}$/.test(value) ? value : '';
++  } catch (_) {
++    return '';
++  }
++}
++
++/** Le jeton local ne part jamais vers un serveur distant. */
++function isLoopbackUrl(url) {
++  try {
++    const host = new URL(normalizeBaseUrl(url)).hostname.toLowerCase();
++    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
++  } catch (_) {
++    return false;
++  }
++}
++
+ async function testUnifiedKey({ apiKey, baseUrl } = {}) {
+   const key = String(apiKey || '').trim();
+   if (!key) return { ok: false, message: 'Clé API unifiée absente.' };
+@@ -161,6 +192,9 @@
+ module.exports = {
+   DEFAULT_UNIFIED_URL,
+   normalizeBaseUrl,
++  routerDataDir,
++  readRouterLocalToken,
++  isLoopbackUrl,
+   testUnifiedKey,
+   synthesizeSpeech,
+   generateChat,
+diff -ruN a/desktop/live.js b/desktop/live.js
+--- a/desktop/live.js	2026-12-02 02:29:46.816799454 +0000
++++ b/desktop/live.js	2026-12-02 02:29:46.818915025 +0000
+@@ -62,7 +62,7 @@
+     },
+     {
+       name: 'type_text',
+-      description: "Écrit/colle du texte directement dans le champ de saisie où le curseur de l'utilisateur est actuellement actif.",
++      description: "Propose d'écrire/coller du texte dans le champ de saisie où le curseur de l'utilisateur est actuellement actif. L'utilisateur doit confirmer dans une boîte de dialogue ; aucune touche Entrée n'est envoyée.",
+       parameters: {
+         type: 'OBJECT',
+         properties: {
+@@ -70,10 +70,6 @@
+             type: 'STRING',
+             description: 'Le texte exact à écrire dans le champ de saisie actif.',
+           },
+-          pressEnter: {
+-            type: 'BOOLEAN',
+-            description: 'Mettre à true uniquement si l’utilisateur demande aussi de valider/envoyer avec Entrée.',
+-          },
+         },
+         required: ['text'],
+       },
+diff -ruN a/desktop/main.js b/desktop/main.js
+--- a/desktop/main.js	2026-12-02 02:29:46.816636390 +0000
++++ b/desktop/main.js	2026-12-02 02:29:46.818863369 +0000
+@@ -32,7 +32,8 @@
+   session,
+   Menu,
+   shell,
+-  dialog
++  dialog,
++  safeStorage
+ } = require('electron');
+ 
+ const fs = require('fs');
+@@ -44,6 +45,8 @@
+ const screenVision = require('./lib/screen-vision');
+ const typeText = require('./lib/type-text');
+ const unifiedApi = require('./lib/unified-api');
++const { resolveStaticPath } = require('./lib/static-guard');
++const { createTypingGuard } = require('./lib/typing-guard');
+ const { TtsHostBridge, DEFAULT_HOST, DEFAULT_PORT } = require('./lib/tts-bridge');
+ const { LiveManager } = require('./live');
+ const { composeLiveInstruction } = require('./lib/live-instruction');
+@@ -109,7 +112,39 @@
+       return null;
+     }
+   })(),
+-  logger: console
++  logger: console,
++  // Clés API chiffrées dans state.json (DPAPI sous Windows, liées à la session de l'utilisateur).
++  secretCodec: {
++    isAvailable: () => {
++      try { return safeStorage.isEncryptionAvailable(); } catch (_) { return false; }
++    },
++    encrypt: (plain) => safeStorage.encryptString(plain).toString('base64'),
++    decrypt: (b64) => safeStorage.decryptString(Buffer.from(b64, 'base64'))
++  }
++});
++
++/* Toute saisie dans une autre application passe par une confirmation native (niveau 2). */
++const typingGuard = createTypingGuard({
++  typeText,
++  confirm: async ({ text, source }) => {
++    const origin = source === 'live'
++      ? 'Sarra le demande à voix haute.'
++      : source === 'chat'
++        ? 'Commande « écris … » du chat.'
++        : "Demande venue d'une fenêtre de l'application.";
++    const preview = text.length > 160 ? `${text.slice(0, 160)}…` : text;
++    const { response } = await dialog.showMessageBox({
++      type: 'question',
++      title: 'Sarra',
++      message: 'Saisir ce texte dans la fenêtre active ?',
++      detail: `${origin}\n\n« ${preview} »\n\nAucune touche Entrée ne sera envoyée.`,
++      buttons: ['Annuler', 'Saisir le texte'],
++      defaultId: 0,
++      cancelId: 0,
++      noLink: true
++    });
++    return response === 1;
++  }
+ });
+ 
+ /* -------------------------------------------------------------------------- */
+@@ -158,26 +193,19 @@
+   '.woff2': 'font/woff2'
+ };
+ 
+-// Jamais servis : secrets et journaux restent dans le processus principal.
+-const DENY = new Set(['/desktop/state.json', '/desktop/tts-host.log', '/desktop/start.log', '/start.log', '/boot.log']);
++// Secrets, journaux et .git ne sont jamais servis : voir lib/static-guard.js (normalisation AVANT le test).
+ 
+ function startServer() {
+   return new Promise((resolve, reject) => {
+     server = http.createServer((req, res) => {
+       try {
+         const requestUrl = new URL(req.url, 'http://127.0.0.1');
+-        const pathname = decodeURIComponent(requestUrl.pathname);
+-
+-        if (DENY.has(pathname) || pathname.startsWith('/.git')) {
+-          res.writeHead(403).end('Forbidden');
+-          return;
+-        }
+-
+-        const filePath = path.join(ROOT, path.normalize(pathname));
+-        if (!filePath.startsWith(ROOT)) {
+-          res.writeHead(403).end('Forbidden');
++        const resolved = resolveStaticPath(ROOT, requestUrl.pathname);
++        if (!resolved.ok) {
++          res.writeHead(resolved.status, { 'Content-Type': 'text/plain; charset=utf-8' }).end(resolved.status === 400 ? 'Bad request' : 'Forbidden');
+           return;
+         }
++        const filePath = resolved.filePath;
+ 
+         fs.stat(filePath, (err, stat) => {
+           if (err || !stat.isFile()) {
+@@ -949,7 +977,8 @@
+ 
+   /* ---------------- Module Type Text (saisie dans le champ actif) ---------------- */
+   ipcMain.handle('keyboard:type', async (event, payload = {}) => {
+-    return typeText.typeIntoActiveField(payload.text, { pressEnter: payload.pressEnter === true });
++    // `pressEnter` n'est plus accepté ; la saisie passe par la confirmation native.
++    return typingGuard.guardedType(payload.text, { source: 'ipc' });
+   });
+ 
+   /* ---------------- Vision Proxy & Screen Vision Module (ON/OFF) ---------------- */
+@@ -1000,8 +1029,12 @@
+       if (typeMatch && typeMatch[1]) {
+         const toType = typeMatch[1].replace(/\s+dans le champ.*$/i, '').trim();
+         if (toType) {
+-          const typed = await typeText.typeIntoActiveField(toType, { pressEnter: false });
+-          const replyText = typed.ok ? "C'est écrit dans le champ." : `Impossible d'écrire : ${typed.error}`;
++          const typed = await typingGuard.guardedType(toType, { source: 'chat' });
++          const replyText = typed.ok
++            ? "C'est écrit dans le champ."
++            : typed.declined
++              ? "D'accord, je n'écris rien."
++              : `Impossible d'écrire : ${typed.error}`;
+           store.addExchange(promptText, replyText);
+           broadcast('chat:exchange', { prompt: promptText, reply: replyText, ts: Date.now() });
+           return { ok: true, text: replyText, provider: 'type-text', model: 'local' };
+@@ -1011,7 +1044,8 @@
+       let result = null;
+       const hasUnifiedKey = Boolean(String(store.state.unifiedApiKey || '').trim());
+       const hasGeminiKey = isUsableKey(store.state.geminiApiKey);
+-      const wantsScreen = (payload.includeScreen === true || screenVision.isEnabled()) && (!hasUnifiedKey || hasGeminiKey);
++      // Plus de capture automatique : l'écran n'est joint que si le message le demande explicitement.
++      const wantsScreen = payload.includeScreen === true && (!hasUnifiedKey || hasGeminiKey);
+       if (wantsScreen) {
+         try {
+           const cap = await screenVision.capturePrimaryScreen();
+@@ -1163,9 +1197,8 @@
+         // 0) Outils serveur `type_text` & `see_screen` (à la demande, sans jamais perturber l'audio Live)
+         if (liveEvent.type === 'tool-call' && liveEvent.name === 'type_text') {
+           const textArg = String((liveEvent.args && liveEvent.args.text) || '');
+-          const pressEnter = Boolean(liveEvent.args && liveEvent.args.pressEnter);
+-          console.log(`[type-text] saisie demandée (${textArg.length} car., enter=${pressEnter})`);
+-          void typeText.typeIntoActiveField(textArg, { pressEnter }).then((res) => {
++          console.log(`[type-text] saisie demandée par le modèle (${textArg.length} car.) : confirmation requise`);
++          void typingGuard.guardedType(textArg, { source: 'live' }).then((res) => {
+             liveManager.sendToolResponse(liveEvent.sessionId, liveEvent.toolCallId, 'type_text', res);
+           });
+           return;
+@@ -1274,7 +1307,14 @@
+   async function syncUnifiedKeyFromRouter() {
+     try {
+       const base = unifiedApi.normalizeBaseUrl(store.state.unifiedApiUrl);
+-      const res = await fetch(`${base}/api/auto-key`, { signal: AbortSignal.timeout(2500) });
++      // Le jeton local ne part que vers un routeur de cette machine, jamais vers une URL distante.
++      if (!unifiedApi.isLoopbackUrl(base)) return;
++      const localToken = unifiedApi.readRouterLocalToken();
++      if (!localToken) return; // routeur pas encore démarré (ou ancienne version sans jeton)
++      const res = await fetch(`${base}/api/auto-key`, {
++        headers: { 'x-sarra-local-token': localToken },
++        signal: AbortSignal.timeout(2500)
++      });
+       if (!res.ok) return;
+       const data = await res.json().catch(() => null);
+       if (data && data.ok && data.key && data.key !== store.state.unifiedApiKey) {
+@@ -1431,6 +1471,8 @@
+     win.webContents.on('before-input-event', (event, input) => {
+       if (input.type === 'keyDown' && (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))) {
+         event.preventDefault();
++        // Version installée : DevTools coupées, sauf demande explicite (SARRA_DEVTOOLS=1).
++        if (!isDev && process.env.SARRA_DEVTOOLS !== '1') return;
+         if (win.webContents.isDevToolsOpened()) win.webContents.closeDevTools();
+         else win.webContents.openDevTools({ mode: 'detach' });
+       }
+diff -ruN a/desktop/tests/phase0.test.cjs b/desktop/tests/phase0.test.cjs
+--- a/desktop/tests/phase0.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/tests/phase0.test.cjs	2026-12-02 02:29:46.819088632 +0000
+@@ -0,0 +1,387 @@
++'use strict';
++
++/**
++ * Tests de la phase 0 (cahier des charges Sarra V2.2, §9 et §10).
++ * Lancer :  node --test desktop/tests
++ * Aucun besoin d'Electron : les modules testés n'en dépendent pas
++ * (screen-vision.js est chargé avec un faux module `electron`).
++ */
++
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const http = require('http');
++const Module = require('module');
++
++const LIB = path.join(__dirname, '..', 'lib');
++const { resolveStaticPath, isDeniedRelative } = require(path.join(LIB, 'static-guard.js'));
++const { createTypingGuard } = require(path.join(LIB, 'typing-guard.js'));
++const { StateStore, SECRET_PREFIX } = require(path.join(LIB, 'state-store.js'));
++const unifiedApi = require(path.join(LIB, 'unified-api.js'));
++
++const silent = { warn() {}, error() {}, log() {} };
++const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `sarra-${name}-`));
++
++/* ------------------------------------------------------------------------ */
++/* Serveur statique : critère « /desktop//state.json n'est pas servi »       */
++/* ------------------------------------------------------------------------ */
++
++test('static-guard : refuse toutes les variantes de state.json, journaux, .git et secrets', () => {
++  const root = path.resolve('/srv/sarra');
++  const denied = [
++    '/desktop/state.json',
++    '/desktop//state.json',
++    '/desktop/./state.json',
++    '/Desktop/State.json',
++    '/DESKTOP/STATE.JSON',
++    '/desktop/state.json.',
++    '/desktop/state.json%20',
++    '/desktop/state.json::$DATA',
++    '/desktop/state.json.corrupt-1795',
++    '/desktop/state.json.tmp-4242',
++    '/desktop/%73tate.json',
++    '/desktop/..%2fdesktop/state.json',
++    '/desktop%5cstate.json',
++    '/start.log',
++    '/desktop/tts-host.log',
++    '/model-test.log',
++    '/boot.log',
++    '/.git/config',
++    '/.GIT/HEAD',
++    '/.env.development',
++    '/free-voice-api/data/keys.json',
++    '/free-voice-api/data/providers.json',
++    '/free-voice-api/data/.secret',
++    '/something/.local-token',
++    '/../etc/passwd',
++    '/%2e%2e/%2e%2e/etc/passwd',
++    '/desktop/%00state.json'
++  ];
++  for (const url of denied) {
++    const res = resolveStaticPath(root, url);
++    assert.equal(res.ok, false, `devrait être refusé : ${url}`);
++  }
++});
++
++test('static-guard : sert les fichiers normaux, y compris la page principale accentuée', () => {
++  const root = path.resolve('/srv/sarra');
++  const allowed = [
++    '/' + encodeURI('Sarra — avatar VRM & lipsync avancé.html'),
++    '/desktop/shell.html',
++    '/desktop/settings-panel.html',
++    '/avatar-core/index.js',
++    '/audio/lipsync.js',
++    '/sarra7.vrm'
++  ];
++  for (const url of allowed) {
++    const res = resolveStaticPath(root, url);
++    assert.equal(res.ok, true, `devrait être servi : ${url}`);
++    assert.ok(res.filePath.startsWith(root + path.sep), `reste dans la racine : ${res.filePath}`);
++  }
++  assert.equal(resolveStaticPath(root, '/%E0%A4%A').status, 400, 'URL mal encodée -> 400');
++});
++
++test('static-guard : isDeniedRelative ne confond pas un nom voisin avec un secret', () => {
++  assert.equal(isDeniedRelative('desktop/state-ia.test.js'), false);
++  assert.equal(isDeniedRelative('desktop/lib/state-store.js'), false);
++  assert.equal(isDeniedRelative('audio/catalog.js'), false);
++  assert.equal(isDeniedRelative('desktop/state.json'), true);
++});
++
++test('static-guard : de bout en bout sur un vrai serveur HTTP (chemins bruts)', async () => {
++  const root = tmp('static');
++  fs.mkdirSync(path.join(root, 'desktop'));
++  fs.writeFileSync(path.join(root, 'desktop', 'state.json'), '{"geminiApiKey":"AIza-SECRET"}');
++  fs.writeFileSync(path.join(root, 'desktop', 'shell.html'), '<h1>ok</h1>');
++  fs.writeFileSync(path.join(root, 'start.log'), 'AIza-SECRET dans un journal');
++
++  const server = http.createServer((req, res) => {
++    const resolved = resolveStaticPath(root, new URL(req.url, 'http://127.0.0.1').pathname);
++    if (!resolved.ok) return res.writeHead(resolved.status).end('refused');
++    fs.readFile(resolved.filePath, (err, data) => (err ? res.writeHead(404).end('nf') : res.writeHead(200).end(data)));
++  });
++  await new Promise((r) => server.listen(0, '127.0.0.1', r));
++  const { port } = server.address();
++  const get = (rawPath) => new Promise((resolve, reject) => {
++    http.get({ host: '127.0.0.1', port, path: rawPath }, (res) => {
++      let body = '';
++      res.on('data', (c) => { body += c; });
++      res.on('end', () => resolve({ status: res.statusCode, body }));
++    }).on('error', reject);
++  });
++
++  try {
++    assert.equal((await get('/desktop/shell.html')).status, 200);
++    for (const attack of ['/desktop/state.json', '/desktop//state.json', '/Desktop/STATE.json', '/desktop/state.json.', '/start.log']) {
++      const res = await get(attack);
++      assert.notEqual(res.status, 200, `${attack} ne doit pas être servi`);
++      assert.ok(!res.body.includes('AIza-SECRET'), `${attack} ne doit rien divulguer`);
++    }
++  } finally {
++    await new Promise((r) => server.close(r));
++    fs.rmSync(root, { recursive: true, force: true });
++  }
++});
++
++/* ------------------------------------------------------------------------ */
++/* Saisie dans une autre application                                         */
++/* ------------------------------------------------------------------------ */
++
++function makeGuard({ answer = true, confirmImpl } = {}) {
++  const calls = { confirm: [], typed: [], waits: [] };
++  const guard = createTypingGuard({
++    confirm: confirmImpl || (async (req) => { calls.confirm.push(req); return answer; }),
++    typeText: { typeIntoActiveField: async (text, opts) => { calls.typed.push({ text, opts }); return { ok: true, typedChars: text.length }; } },
++    sleep: async (ms) => { calls.waits.push(ms); }
++  });
++  return { guard, calls };
++}
++
++test('typing-guard : rien n\'est tapé sans accord, et l\'accord vient de la confirmation', async () => {
++  const { guard, calls } = makeGuard({ answer: false });
++  const res = await guard.guardedType('bonjour', { source: 'live' });
++  assert.equal(res.ok, false);
++  assert.equal(res.declined, true);
++  assert.equal(calls.typed.length, 0);
++  assert.deepEqual(calls.confirm, [{ text: 'bonjour', source: 'live' }]);
++});
++
++test('typing-guard : après accord, Entrée n\'est jamais envoyée', async () => {
++  const { guard, calls } = makeGuard({ answer: true });
++  const res = await guard.guardedType('bonjour', { source: 'chat' });
++  assert.equal(res.ok, true);
++  assert.deepEqual(calls.typed, [{ text: 'bonjour', opts: { pressEnter: false } }]);
++  assert.deepEqual(calls.waits, [250], 'attend que le focus revienne à la fenêtre cible');
++});
++
++test('typing-guard : un accord truthy mais non booléen, une erreur ou un refus = pas de saisie', async () => {
++  for (const impl of [async () => 'oui', async () => 1, async () => { throw new Error('boom'); }, async () => undefined]) {
++    const { guard, calls } = makeGuard({ confirmImpl: impl });
++    const res = await guard.guardedType('x', { source: 'live' });
++    assert.equal(res.ok, false);
++    assert.equal(calls.typed.length, 0);
++  }
++});
++
++test('typing-guard : une seule confirmation à la fois, texte vide ou trop long refusés', async () => {
++  let release;
++  const gate = new Promise((r) => { release = r; });
++  const { guard, calls } = makeGuard({ confirmImpl: async () => { await gate; return true; } });
++
++  const first = guard.guardedType('premier', { source: 'live' });
++  const second = await guard.guardedType('deuxième', { source: 'live' });
++  assert.equal(second.ok, false);
++  assert.equal(second.busy, true);
++  release();
++  assert.equal((await first).ok, true);
++  assert.equal(calls.typed.length, 1);
++  assert.equal(calls.typed[0].text, 'premier');
++
++  const { guard: g2, calls: c2 } = makeGuard();
++  assert.equal((await g2.guardedType('   ')).ok, false);
++  assert.equal((await g2.guardedType('a'.repeat(5001))).ok, false);
++  assert.equal(c2.confirm.length, 0, 'pas de boîte de dialogue pour une saisie invalide');
++});
++
++test('le modèle ne connaît plus pressEnter (schéma Live et consigne)', () => {
++  const { composeLiveInstruction } = require(path.join(LIB, 'live-instruction.js'));
++  const text = composeLiveInstruction({ state: { avatarName: 'Sarra', userName: 'Test' } });
++  assert.ok(text.includes('type_text'));
++  assert.ok(!/pressEnter/.test(text), 'la consigne ne mentionne plus pressEnter');
++  const liveSource = fs.readFileSync(path.join(__dirname, '..', 'live.js'), 'utf8');
++  assert.ok(!/pressEnter/.test(liveSource), 'le schéma de l\'outil n\'a plus de pressEnter');
++});
++
++test('main.js : aucun appel direct à typeIntoActiveField, plus de DENY, plus de capture automatique', () => {
++  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
++  assert.equal((main.match(/typeText\.typeIntoActiveField\(/g) || []).length, 0);
++  assert.ok(!/\bDENY\b/.test(main), 'ancienne liste DENY supprimée');
++  assert.ok(!/screenVision\.isEnabled\(\)/.test(main), 'plus de capture déclenchée par le réglage global');
++  assert.match(main, /wantsScreen = payload\.includeScreen === true/);
++  assert.match(main, /secretCodec:/);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Capture d'écran : critère « dix messages, aucune capture »                */
++/* ------------------------------------------------------------------------ */
++
++test('screen-vision : désactivée par défaut', () => {
++  const realLoad = Module._load;
++  Module._load = function patched(request, ...rest) {
++    if (request === 'electron') return { desktopCapturer: {}, screen: {} };
++    return realLoad.call(this, request, ...rest);
++  };
++  try {
++    delete require.cache[require.resolve(path.join(LIB, 'screen-vision.js'))];
++    const sv = require(path.join(LIB, 'screen-vision.js'));
++    assert.equal(sv.isEnabled(), false);
++    assert.equal(sv.getStatus().enabled, false);
++  } finally {
++    Module._load = realLoad;
++  }
++});
++
++/* ------------------------------------------------------------------------ */
++/* Clés API : critère « state.json ne contient plus de clé »                 */
++/* ------------------------------------------------------------------------ */
++
++// Faux codec réversible (pas du vrai chiffrement : sert à vérifier la plomberie).
++const fakeCodec = (available = true) => ({
++  isAvailable: () => available,
++  encrypt: (s) => Buffer.from(`ENC(${s})`, 'utf8').toString('base64'),
++  decrypt: (b64) => {
++    const raw = Buffer.from(b64, 'base64').toString('utf8');
++    if (!raw.startsWith('ENC(')) throw new Error('bloc invalide');
++    return raw.slice(4, -1);
++  }
++});
++
++const KEYS = { geminiApiKey: 'AIzaSyFAKE-GEMINI-KEY-0123456789', unifiedApiKey: 'fva_live_FAKEUNIFIED0123456789' };
++
++test('state-store : les clés ne sont jamais écrites en clair quand un codec est fourni', async () => {
++  const dir = tmp('state');
++  try {
++    const store = new StateStore({ dir, logger: silent, secretCodec: fakeCodec() });
++    store.load();
++    store.patch(KEYS);
++    await store.saveNow();
++
++    const onDisk = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
++    assert.ok(!onDisk.includes(KEYS.geminiApiKey), 'clé Gemini absente du fichier');
++    assert.ok(!onDisk.includes(KEYS.unifiedApiKey), 'clé unifiée absente du fichier');
++    const parsed = JSON.parse(onDisk);
++    assert.ok(parsed.geminiApiKey.startsWith(SECRET_PREFIX));
++    assert.ok(parsed.unifiedApiKey.startsWith(SECRET_PREFIX));
++
++    // Rechargement : les clés reviennent en mémoire.
++    const again = new StateStore({ dir, logger: silent, secretCodec: fakeCodec() });
++    again.load();
++    assert.equal(again.state.geminiApiKey, KEYS.geminiApiKey);
++    assert.equal(again.state.unifiedApiKey, KEYS.unifiedApiKey);
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('state-store : un ancien state.json en clair est migré dès le premier chargement', async () => {
++  const dir = tmp('migrate');
++  try {
++    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ avatarName: 'Sarra', ...KEYS }));
++    const store = new StateStore({ dir, logger: silent, secretCodec: fakeCodec() });
++    store.load();
++    assert.equal(store.state.geminiApiKey, KEYS.geminiApiKey, 'la clé reste utilisable');
++    await store.saveNow();
++    const onDisk = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
++    assert.ok(!onDisk.includes(KEYS.geminiApiKey));
++    assert.ok(!onDisk.includes(KEYS.unifiedApiKey));
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('state-store : chiffrement indisponible = clés gardées en mémoire, rien en clair sur le disque', async () => {
++  const dir = tmp('nocrypto');
++  const warnings = [];
++  try {
++    const store = new StateStore({ dir, logger: { ...silent, warn: (m) => warnings.push(m) }, secretCodec: fakeCodec(false) });
++    store.load();
++    store.patch(KEYS);
++    await store.saveNow();
++    const onDisk = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
++    assert.ok(!onDisk.includes(KEYS.geminiApiKey));
++    assert.ok(!onDisk.includes(KEYS.unifiedApiKey));
++    assert.equal(store.state.geminiApiKey, KEYS.geminiApiKey, 'la session en cours garde sa clé');
++    assert.equal(warnings.filter((w) => /chiffrement indisponible/.test(w)).length, 1, 'un seul avertissement');
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('state-store : une valeur chiffrée illisible devient une clé vide, sans planter', () => {
++  const dir = tmp('corrupt');
++  try {
++    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ geminiApiKey: `${SECRET_PREFIX}@@pas-du-base64@@`, unifiedApiKey: '' }));
++    const store = new StateStore({ dir, logger: silent, secretCodec: fakeCodec() });
++    store.load();
++    assert.equal(store.state.geminiApiKey, '');
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('state-store : sans codec, comportement historique inchangé (scripts et tests hors Electron)', async () => {
++  const dir = tmp('legacy');
++  try {
++    const store = new StateStore({ dir, logger: silent });
++    store.load();
++    store.patch({ geminiApiKey: KEYS.geminiApiKey });
++    await store.saveNow();
++    assert.ok(fs.readFileSync(path.join(dir, 'state.json'), 'utf8').includes(KEYS.geminiApiKey));
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('state-store : la vue masquée cache aussi la clé unifiée', () => {
++  const store = new StateStore({ dir: tmp('redact'), logger: silent });
++  store.state = { ...store.state, ...KEYS };
++  const view = store.redacted();
++  assert.equal(view.geminiApiKey, '***');
++  assert.equal(view.unifiedApiKey, '***');
++  assert.equal(view.hasUnifiedKey, true);
++  assert.ok(!JSON.stringify(view).includes(KEYS.unifiedApiKey));
++});
++
++/* ------------------------------------------------------------------------ */
++/* Clé Gemini hors de l'URL                                                  */
++/* ------------------------------------------------------------------------ */
++
++test('gemini.generateVisionReply : la clé est dans un en-tête, pas dans l\'URL', async () => {
++  const gemini = require(path.join(LIB, 'gemini.js'));
++  const realFetch = global.fetch;
++  let seen = null;
++  global.fetch = async (url, init) => {
++    seen = { url: String(url), headers: init.headers };
++    return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }) };
++  };
++  try {
++    const out = await gemini.generateVisionReply({ state: { geminiApiKey: KEYS.geminiApiKey }, image: 'AAAA', prompt: 'test' });
++    assert.equal(out.text, 'ok');
++    assert.ok(!seen.url.includes(KEYS.geminiApiKey), 'clé absente de l\'URL');
++    assert.ok(!/[?&]key=/.test(seen.url));
++    assert.equal(seen.headers['x-goog-api-key'], KEYS.geminiApiKey);
++  } finally {
++    global.fetch = realFetch;
++  }
++});
++
++/* ------------------------------------------------------------------------ */
++/* Jeton local du routeur (côté application de bureau)                       */
++/* ------------------------------------------------------------------------ */
++
++test('unified-api : dossier de données du routeur, lecture du jeton, boucle locale', () => {
++  assert.equal(unifiedApi.routerDataDir({ FVA_DATA_DIR: 'X:\\data' }, 'win32', 'C:\\Users\\u'), 'X:\\data');
++  assert.equal(unifiedApi.routerDataDir({ APPDATA: '/AppData' }, 'win32', '/home/u'), path.join('/AppData', 'Sarra-Free-Voice-API'));
++  assert.equal(unifiedApi.routerDataDir({}, 'linux', '/home/u'), path.join('/home/u', '.sarra-free-voice-api'));
++
++  const dir = tmp('token');
++  try {
++    assert.equal(unifiedApi.readRouterLocalToken(dir), '', 'fichier absent');
++    fs.writeFileSync(path.join(dir, '.local-token'), 'pas-un-jeton');
++    assert.equal(unifiedApi.readRouterLocalToken(dir), '', 'format invalide');
++    const good = 'a1'.repeat(32);
++    fs.writeFileSync(path.join(dir, '.local-token'), `${good}\n`);
++    assert.equal(unifiedApi.readRouterLocalToken(dir), good);
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++
++  for (const ok of ['http://127.0.0.1:3000', 'http://localhost:3000', 'http://[::1]:3000', '', undefined]) {
++    assert.equal(unifiedApi.isLoopbackUrl(ok), true, `local : ${ok}`);
++  }
++  for (const bad of ['https://api.exemple.com', 'http://127.0.0.1.evil.com:3000', 'http://192.168.1.20:3000', 'http://localhost.evil.com']) {
++    assert.equal(unifiedApi.isLoopbackUrl(bad), false, `distant : ${bad}`);
++  }
++});
+diff -ruN a/free-voice-api/lib/local-token.js b/free-voice-api/lib/local-token.js
+--- a/free-voice-api/lib/local-token.js	1970-01-01 00:00:00.000000000 +0000
++++ b/free-voice-api/lib/local-token.js	2026-12-02 02:29:46.819178145 +0000
+@@ -0,0 +1,60 @@
++"use strict";
++/* Jeton local : protège /api/auto-key, la seule route qui rend la clé unifiée.
++   - Le jeton vit dans le dossier de données du routeur (hors du dépôt), droits 0600.
++   - L'application de bureau le lit sur le disque et le renvoie dans un en-tête ;
++     une page web ne peut ni lire ce fichier ni envoyer cet en-tête sans preflight CORS
++     (et /api/* n'envoie jamais d'en-tête CORS).
++   - Un processus local qui lit déjà `.secret` peut lire le jeton : cette protection
++     vise les pages web et les attaques par « DNS rebinding », pas les autres programmes
++     de la même session. */
++const fs = require("fs");
++const path = require("path");
++const crypto = require("crypto");
++
++const TOKEN_FILE = ".local-token";
++const TOKEN_RE = /^[a-f0-9]{64}$/;
++
++function ensureLocalToken(dataDir) {
++  const file = path.join(dataDir, TOKEN_FILE);
++  const read = () => {
++    try {
++      const value = fs.readFileSync(file, "utf8").trim();
++      return TOKEN_RE.test(value) ? value : "";
++    } catch {
++      return "";
++    }
++  };
++  const existing = read();
++  if (existing) return existing;
++
++  fs.mkdirSync(dataDir, { recursive: true });
++  const token = crypto.randomBytes(32).toString("hex");
++  try {
++    fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" });
++    return token;
++  } catch (err) {
++    if (err && err.code === "EEXIST") {
++      // Fichier vide ou invalide laissé par un arrêt brutal : on le remplace.
++      const again = read();
++      if (again) return again;
++      fs.writeFileSync(file, token, { mode: 0o600 });
++      return token;
++    }
++    throw err;
++  }
++}
++
++function verifyLocalToken(provided, expected) {
++  const a = Buffer.from(String(provided || ""), "utf8");
++  const b = Buffer.from(String(expected || ""), "utf8");
++  if (!b.length || a.length !== b.length) return false;
++  return crypto.timingSafeEqual(a, b);
++}
++
++/* Contre le DNS rebinding : l'en-tête Host doit nommer le routeur lui-même. */
++function isLocalHostHeader(hostHeader, port) {
++  const host = String(hostHeader || "").trim().toLowerCase();
++  return host === `127.0.0.1:${port}` || host === `localhost:${port}` || host === `[::1]:${port}`;
++}
++
++module.exports = { TOKEN_FILE, ensureLocalToken, verifyLocalToken, isLocalHostHeader };
+diff -ruN a/free-voice-api/server.js b/free-voice-api/server.js
+--- a/free-voice-api/server.js	2026-12-02 02:29:46.817237064 +0000
++++ b/free-voice-api/server.js	2026-12-02 02:29:46.819112279 +0000
+@@ -15,11 +15,14 @@
+ const store = require("./lib/store");
+ const { forwardTts } = require("./lib/forward");
+ const { generateDemoWav } = require("./lib/demo");
++const { ensureLocalToken, verifyLocalToken, isLocalHostHeader } = require("./lib/local-token");
+ 
+ const PORT = Number(process.env.PORT || 3000);
+ const HOST = process.env.HOST || "127.0.0.1"; // local uniquement par défaut (HOST=0.0.0.0 pour exposer)
+ const PUBLIC_DIR = path.join(__dirname, "public");
+ const CHARS_PER_MINUTE = 1000;
++/* Jeton local (dossier de données du routeur, droits 0600) : exigé par /api/auto-key. */
++const LOCAL_TOKEN = ensureLocalToken(store.DATA_DIR);
+ 
+ /* ---- Mémoire courte des modèles Gemini : évite de retenter un modèle saturé ---- */
+ const modelCooldownUntil = new Map();
+@@ -375,6 +378,12 @@
+     if (pathname === "/api/health") return json(res, 200, { ok: true, uptime: process.uptime(), dataDir: store.DATA_DIR });
+ 
+     if (pathname === "/api/auto-key" && method === "GET") {
++      /* Rend la clé unifiée : jeton local obligatoire, Host = le routeur lui-même (anti DNS rebinding),
++         aucun en-tête Origin (une page web en envoie un). */
++      const provided = req.headers["x-sarra-local-token"];
++      if (!isLocalHostHeader(req.headers.host, PORT) || req.headers.origin || !verifyLocalToken(provided, LOCAL_TOKEN)) {
++        return json(res, 401, { ok: false, error: "Jeton local requis pour /api/auto-key." });
++      }
+       const { record, key } = store.ensureDefaultAppKey();
+       const catalog = store.getCatalog();
+       const ks = store.keysStatus();
+diff -ruN a/free-voice-api/tests/local-token.test.cjs b/free-voice-api/tests/local-token.test.cjs
+--- a/free-voice-api/tests/local-token.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/free-voice-api/tests/local-token.test.cjs	2026-12-02 02:29:46.819223230 +0000
+@@ -0,0 +1,122 @@
++'use strict';
++
++/**
++ * Tests du jeton local de /api/auto-key (phase 0, critère : « /api/auto-key refuse un appel sans jeton »).
++ * Lancer :  node --test free-voice-api/tests
++ * Le test de bout en bout démarre le vrai server.js sur un port libre, avec un dossier de données jetable.
++ */
++
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const net = require('net');
++const http = require('http');
++const { spawn } = require('child_process');
++
++const ROOT = path.join(__dirname, '..');
++const { ensureLocalToken, verifyLocalToken, isLocalHostHeader, TOKEN_FILE } = require(path.join(ROOT, 'lib', 'local-token.js'));
++
++const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `fva-${name}-`));
++
++test('ensureLocalToken : crée un jeton de 64 caractères, le garde, remplace un fichier invalide', () => {
++  const dir = tmp('token');
++  try {
++    const first = ensureLocalToken(dir);
++    assert.match(first, /^[a-f0-9]{64}$/);
++    assert.equal(ensureLocalToken(dir), first, 'stable d\'un démarrage à l\'autre');
++    fs.writeFileSync(path.join(dir, TOKEN_FILE), 'corrompu');
++    const replaced = ensureLocalToken(dir);
++    assert.match(replaced, /^[a-f0-9]{64}$/);
++    assert.notEqual(replaced, first);
++    if (process.platform !== 'win32') {
++      assert.equal(fs.statSync(path.join(dir, TOKEN_FILE)).mode & 0o777, 0o600);
++    }
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('verifyLocalToken : égalité stricte, jamais vrai pour un jeton vide ou de longueur différente', () => {
++  const t = 'ab'.repeat(32);
++  assert.equal(verifyLocalToken(t, t), true);
++  assert.equal(verifyLocalToken(t.slice(1), t), false);
++  assert.equal(verifyLocalToken(`${t}0`, t), false);
++  assert.equal(verifyLocalToken('', ''), false);
++  assert.equal(verifyLocalToken(undefined, t), false);
++  assert.equal(verifyLocalToken(t, ''), false);
++});
++
++test('isLocalHostHeader : seul le routeur lui-même est accepté (anti DNS rebinding)', () => {
++  assert.equal(isLocalHostHeader('127.0.0.1:3000', 3000), true);
++  assert.equal(isLocalHostHeader('localhost:3000', 3000), true);
++  assert.equal(isLocalHostHeader('LOCALHOST:3000', 3000), true);
++  assert.equal(isLocalHostHeader('[::1]:3000', 3000), true);
++  assert.equal(isLocalHostHeader('evil.example:3000', 3000), false);
++  assert.equal(isLocalHostHeader('127.0.0.1.evil.example:3000', 3000), false);
++  assert.equal(isLocalHostHeader('127.0.0.1:3001', 3000), false);
++  assert.equal(isLocalHostHeader(undefined, 3000), false);
++});
++
++const freePort = () => new Promise((resolve) => {
++  const s = net.createServer();
++  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
++});
++
++const request = (port, headers = {}, urlPath = '/api/auto-key') => new Promise((resolve, reject) => {
++  const req = http.request({ host: '127.0.0.1', port, path: urlPath, method: 'GET', headers }, (res) => {
++    let body = '';
++    res.on('data', (c) => { body += c; });
++    res.on('end', () => {
++      let json = null;
++      try { json = JSON.parse(body); } catch { /* pas du JSON */ }
++      resolve({ status: res.statusCode, json, body });
++    });
++  });
++  req.on('error', reject);
++  req.end();
++});
++
++test('server.js de bout en bout : /api/auto-key exige le jeton, le bon Host et aucun Origin', async () => {
++  const dataDir = tmp('data');
++  const port = await freePort();
++  const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
++    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', FVA_DATA_DIR: dataDir },
++    stdio: ['ignore', 'pipe', 'pipe']
++  });
++  let log = '';
++  child.stdout.on('data', (c) => { log += c; });
++  child.stderr.on('data', (c) => { log += c; });
++
++  try {
++    // Attend que le serveur réponde (jusqu'à ~8 s).
++    let up = false;
++    for (let i = 0; i < 80 && !up; i += 1) {
++      try { up = (await request(port, {}, '/api/health')).status === 200; } catch { await new Promise((r) => setTimeout(r, 100)); }
++    }
++    assert.ok(up, `le serveur n'a pas démarré :\n${log}`);
++
++    const token = fs.readFileSync(path.join(dataDir, TOKEN_FILE), 'utf8').trim();
++    assert.match(token, /^[a-f0-9]{64}$/);
++
++    const none = await request(port);
++    assert.equal(none.status, 401, 'sans jeton');
++    assert.ok(!none.body.includes('fva_live_'), 'aucune clé dans la réponse refusée');
++
++    assert.equal((await request(port, { 'x-sarra-local-token': 'x'.repeat(64) })).status, 401, 'mauvais jeton');
++    assert.equal((await request(port, { 'x-sarra-local-token': token, Origin: 'https://evil.example' })).status, 401, 'avec Origin');
++    assert.equal((await request(port, { 'x-sarra-local-token': token, Host: `evil.example:${port}` })).status, 401, 'mauvais Host');
++
++    const ok = await request(port, { 'x-sarra-local-token': token });
++    assert.equal(ok.status, 200, 'bon jeton');
++    assert.equal(ok.json.ok, true);
++    assert.match(ok.json.key, /^fva_live_/);
++
++    assert.equal((await request(port, {}, '/api/health')).status, 200, 'le reste du tableau de bord ne change pas');
++  } finally {
++    child.kill();
++    await new Promise((r) => child.once('exit', r));
++    fs.rmSync(dataDir, { recursive: true, force: true });
++  }
++});

@@ -1,0 +1,12 @@
+{
+  "name": "free-voice-api",
+  "version": "1.0.0",
+  "description": "Free-IA-vocales-Apis — les free tiers d'IA vocale derrière un seul endpoint /v1 (clés chiffrées, routage, failover, suivi d'usage). Inspiré de freellmapi.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

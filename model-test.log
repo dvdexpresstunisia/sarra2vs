@@ -1,0 +1,44 @@
+[2026-12-01T00:29:05.727Z] Journal des tests de modèles Sarra initialisé.
+
+[01:29:35] OK (4658 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=google-ai-studio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/wav | bytes=342330
+
+[01:30:59] OK (2776 ms) | modèle=elevenlabs/Eleven v4 Turbo | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=google-ai-studio | modelUsed=elevenlabs/Eleven v4 Turbo | routerMode=live | mime=audio/wav | bytes=209850
+
+[02:05:36] OK (2062 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/mpeg | bytes=80665
+
+[02:11:35] OK (1806 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/mpeg | bytes=81083
+
+[02:12:53] OK (1255 ms) | modèle=elevenlabs/Eleven v4 | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=elevenlabs/Eleven v4 | routerMode=live | mime=audio/mpeg | bytes=57677
+
+[02:17:12] OK (4889 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=google-ai-studio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/wav | bytes=365370
+
+[02:31:06] OK (1749 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/mpeg | bytes=84426
+
+[02:33:42] OK (1598 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/mpeg | bytes=77739
+
+[02:33:50] OK (1544 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/mpeg | bytes=78993
+
+[02:34:10] OK (1438 ms) | modèle=google-ai-studio/gemini-2.5-flash-preview-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-2.5-flash-preview-tts | routerMode=live | mime=audio/mpeg | bytes=78993
+
+[02:37:36] OK (1103 ms) | modèle=auto | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=S2.1 Pro | routerMode=live | mime=audio/mpeg | bytes=55169
+
+[09:27:37] OK (1308 ms) | modèle=auto | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=S2.1 Pro | routerMode=live | mime=audio/mpeg | bytes=53079
+
+[09:27:51] OK (1155 ms) | modèle=google-ai-studio/gemini-3.8-flash-tts | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-3.8-flash-tts | routerMode=live | mime=audio/mpeg | bytes=71052
+
+[09:29:06] OK (1261 ms) | modèle=google-ai-studio/gemini-3.5-flash-lite | url=http://127.0.0.1:3000/v1/audio/speech
+  HTTP=200 | providerUsed=fish-audio | modelUsed=google-ai-studio/gemini-3.5-flash-lite | routerMode=live | mime=audio/mpeg | bytes=78993
+

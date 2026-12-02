@@ -1,0 +1,2635 @@
+diff -ruN a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+--- a/.github/workflows/ci.yml	1970-01-01 00:00:00.000000000 +0000
++++ b/.github/workflows/ci.yml	2026-12-02 12:22:27.387458532 +0000
+@@ -0,0 +1,27 @@
++# Contrôle automatique à chaque envoi sur GitHub (inutile tant que le projet n'y est pas).
++name: contrôle
++on:
++  push:
++  pull_request:
++jobs:
++  windows:
++    runs-on: windows-latest
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          lfs: false
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++      - name: Tests (syntaxe, secrets, paquet, tests)
++        run: node scripts/test.mjs
++      - name: Contenu du paquet
++        run: node scripts/check-package.mjs
++  linux:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++      - run: node scripts/test.mjs
+diff -ruN a/scripts/LISEZMOI-OUTILS.md b/scripts/LISEZMOI-OUTILS.md
+--- a/scripts/LISEZMOI-OUTILS.md	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/LISEZMOI-OUTILS.md	2026-12-02 12:22:27.386180732 +0000
+@@ -0,0 +1,62 @@
++# Outils de développement de Sarra
++
++Tout est en Node (aucune dépendance). Seul `git` doit être installé.
++
++## Une seule commande de contrôle
++
++    npm test            (ou : node scripts/test.mjs)
++
++Trois étapes : syntaxe de tous les fichiers JS, recherche de clés/fichiers interdits, puis tous les tests.
++`--rapide` saute les tests des outils eux-mêmes (`scripts/tests`), `--seulement=syntaxe,secrets,tests` choisit les étapes.
++Un script de navigateur qui n'est pas du JS pur ? Ajoute son chemin dans `scripts/syntax-ignore.txt`.
++
++## Appliquer les patchs sans risque
++
++Première fois seulement, depuis le dossier `sarra2` :
++
++    git apply ..\sarra2-outils-dev.patch
++    node scripts\apply-patches.mjs init
++
++`init` crée le dépôt git, sauvegarde ton dossier tel quel et reconnaît les patchs déjà appliqués.
++Ensuite (`scripts\patchs.cmd` est un raccourci de `node scripts\apply-patches.mjs`) :
++
++    patchs status                     où en est-on
++    patchs appliquer --a-blanc        essai complet dans une copie jetable, ton dossier n'est pas touché
++    patchs appliquer                  applique les patchs manquants, dans l'ordre
++    patchs retour                     annule le dernier patch (ou : retour --avant NOM)
++
++Pour chaque patch : sauvegarde git de ton état, vérification, application, tests. Si une étape échoue,
++le dossier revient exactement comme avant. Tes fichiers ignorés (`state.json`, `.env*`) ne sont jamais touchés.
++
++Les `.patch` sont cherchés dans `Patchs\` puis dans le dossier parent. Deux versions différentes du même nom : refus.
++Un patch dont le fichier a changé depuis son application est signalé (`retour --avant NOM`, puis `appliquer`).
++Un fichier **vide** qui bloque la création d'un dossier (ex. `desktop\lib\broker`) : `appliquer --supprimer-vides`.
++Fins de ligne Windows (CRLF) tolérées. Ordre personnalisé : fichier `ORDRE.txt` à côté des patchs.
++
++## Garde-fou anti-clés (hook git)
++
++`init` branche `scripts/hooks/pre-commit`. Il refuse un commit qui contient une clé (`AIza…`, `sk-…`, jetons…),
++un fichier interdit (`state.json`, `.env*`, `keys.json`, `*.log`, `*.pem`…), un fichier de plus de 50 Mo
++(`SARRA_MAX_FILE_MB`) ou un JS qui ne compile pas. Faux positif sur une clé : ajoute `secret-scan:ignore`
++en commentaire sur la ligne. `SARRA_PRECOMMIT_TESTS=1` lance aussi les tests au commit.
++
++## Surveillance (à lancer de temps en temps, ou à planifier)
++
++| Commande | Rôle |
++|---|---|
++| `node scripts\audit-journal.mjs [--depuis 24h] [--ecrire]` | Lit le journal des actions de Sarra : action N2 sans confirmation, N3 exécuté, secret dans le journal, rafales, erreurs en masse, refus répétés du modèle. Code de sortie 0 / 1 (avertissement) / 2 (grave) / 3 (journal introuvable). Le journal est cherché dans `%APPDATA%\sarra-desktop\journal\` ; sinon `--journal CHEMIN`. |
++| `node scripts\deps-watch.mjs [--ecrire]` | `npm outdated` + `npm audit` pour `desktop` et `free-voice-api` (réseau nécessaire, `npm install` fait avant). |
++| `node scripts\check-package.mjs [--liste fichiers.txt]` | Vérifie que le paquet Electron n'embarque ni tests, ni `state.json`, ni `.env`, ni journaux, et que les `extraResources` existent. `--liste` contrôle aussi le contenu réel : `npx @electron/asar list app.asar > fichiers.txt`. |
++
++`npm test` affiche le résultat du contrôle du paquet en simple avertissement. Le patch `sarra2-paquet.patch`
++ajoute les exclusions manquantes dans `desktop\package.json` (`!tests/**`, `!.env*`, `!**/*.log`) ; `appliquer` le prend en dernier.
++
++Planifier l'audit chaque nuit (Windows, une fois) :
++
++    schtasks /Create /SC DAILY /ST 03:30 /TN "Sarra audit" /TR "node D:\claude-avatar\sarra2\scripts\audit-journal.mjs --ecrire"
++
++Le rapport est écrit à côté du journal (`audit-AAAA-MM-JJ.txt`). Même principe pour `deps-watch.mjs --ecrire` chaque semaine (`/SC WEEKLY`).
++
++`.github/workflows/ci.yml` lance `npm test` et le contrôle du paquet sous Windows et Linux à chaque envoi sur GitHub ;
++il ne sert à rien tant que le projet n'y est pas. Le test de démarrage d'Electron n'existe pas encore (le mode `--smoke` du script
++`desktop:smoke` n'est pas implémenté dans `main.js`).
+diff -ruN a/scripts/apply-patches.mjs b/scripts/apply-patches.mjs
+--- a/scripts/apply-patches.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/apply-patches.mjs	2026-12-02 12:22:27.386161253 +0000
+@@ -0,0 +1,612 @@
++#!/usr/bin/env node
++// Application sûre des patchs de Sarra.
++//
++//   node scripts/apply-patches.mjs init        prépare git (une seule fois) et reconnaît les patchs déjà appliqués
++//   node scripts/apply-patches.mjs status      où en est-on ?
++//   node scripts/apply-patches.mjs appliquer   applique les patchs manquants, dans l'ordre
++//   node scripts/apply-patches.mjs retour      annule le dernier patch (ou --avant NOM)
++//
++// Pour chaque patch : sauvegarde git de ton état, vérification (git apply --check),
++// application, tests ; si une étape échoue, ton dossier revient exactement comme avant.
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import crypto from 'node:crypto';
++import { spawnSync } from 'node:child_process';
++import { fileURLToPath } from 'node:url';
++import { git, gitAvailable, isOwnRepo, hasCommits, listProjectFiles, absPath, readWorking, sizeWorking, stagedFiles, readStaged, sizeStaged, maxFileMbFromEnv } from './lib/files.mjs';
++import { scanFiles, formatFindings } from './lib/secrets.mjs';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++export const TAG = '[sarra-patch]';
++export const REGISTRY = '.sarra-patches.json';
++export const KNOWN_ORDER = [
++  'sarra2-outils-dev.patch',
++  'sarra2-phase0.patch',
++  'sarra2-phase0b-fin.patch',
++  'sarra2-phase1-broker.patch',
++  'sarra2-phase1-yeux.patch',
++  'sarra2-phase1-mains.patch',
++  'sarra2-paquet.patch',
++];
++const BLOCK_START = '# >>> sarra-outils (géré par scripts/apply-patches.mjs)';
++const BLOCK_END = '# <<< sarra-outils';
++const GITIGNORE_BLOCK = [
++  BLOCK_START,
++  'node_modules/',
++  'dist/',
++  '*.rar',
++  '*.log',
++  'state.json',
++  'state.json.*',
++  '.env',
++  '.env.*',
++  '!.env.example',
++  'free-voice-api/data/keys.json',
++  'Patchs/',
++  '*.patch',
++  '*.tmp',
++  'Thumbs.db',
++  BLOCK_END,
++].join('\n');
++
++/* ------------------------------------------------------------------ */
++/* Utilitaires                                                         */
++/* ------------------------------------------------------------------ */
++
++const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
++const short = (s) => s.slice(0, 12);
++
++function makeCtx(over = {}) {
++  const lines = [];
++  return {
++    root: ROOT,
++    patchDirs: null, // null = Patchs/ puis dossier parent
++    log: (s = '') => console.log(s),
++    env: process.env,
++    lines,
++    ...over,
++  };
++}
++
++const G = (ctx, args, opts) => git(ctx.root, args, opts);
++
++function identityArgs(ctx) {
++  const name = G(ctx, ['config', 'user.name']).stdout.trim();
++  const mail = G(ctx, ['config', 'user.email']).stdout.trim();
++  return name && mail ? [] : ['-c', 'user.name=Sarra outils', '-c', 'user.email=sarra-outils@localhost'];
++}
++
++function head(ctx) {
++  const r = G(ctx, ['rev-parse', 'HEAD']);
++  return r.ok ? r.stdout.trim() : null;
++}
++
++function porcelain(ctx) {
++  return G(ctx, ['status', '--porcelain', '-z']).stdout.split('\0').filter(Boolean);
++}
++
++/** Décode un chemin entre guillemets d'un en-tête git (\303\240, \", \\ …). */
++export function unquoteGit(p) {
++  if (!p.startsWith('"') || !p.endsWith('"')) return p;
++  const bytes = [];
++  const s = p.slice(1, -1);
++  for (let i = 0; i < s.length; i++) {
++    if (s[i] === '\\') {
++      const oct = s.slice(i + 1, i + 4);
++      if (/^[0-7]{3}$/.test(oct)) { bytes.push(parseInt(oct, 8)); i += 3; continue; }
++      const map = { n: 10, t: 9, '"': 34, '\\': 92 };
++      bytes.push(map[s[i + 1]] ?? s.charCodeAt(i + 1));
++      i += 1;
++    } else {
++      bytes.push(...Buffer.from(s[i], 'utf8'));
++    }
++  }
++  return Buffer.from(bytes).toString('utf8');
++}
++
++/** Chemins créés ou modifiés par un patch (lignes « +++ b/… »). */
++export function patchTargets(buf) {
++  const out = new Set();
++  for (const m of buf.toString('latin1').matchAll(/^\+\+\+ (.+)$/gm)) {
++    let p = m[1].replace(/\r$/, '');
++    if (!p.startsWith('"')) p = p.replace(/\t.*$/, '');
++    if (p === '/dev/null') continue;
++    // chemin entre guillemets : octal ASCII ; sinon octets UTF-8 lus en latin1
++    p = p.startsWith('"') ? unquoteGit(p.replace(/"\t.*$/, '"')) : Buffer.from(p, 'latin1').toString('utf8');
++    out.add(p.replace(/^b\//, ''));
++  }
++  return [...out];
++}
++
++function readRegistry(ctx) {
++  const buf = readWorking(ctx.root, REGISTRY);
++  if (!buf) return { version: 1, patches: [] };
++  try {
++    const j = JSON.parse(buf.toString('utf8'));
++    return { version: 1, patches: Array.isArray(j.patches) ? j.patches : [] };
++  } catch {
++    return { version: 1, patches: [] };
++  }
++}
++
++function writeRegistry(ctx, reg) {
++  fs.writeFileSync(absPath(ctx.root, REGISTRY), `${JSON.stringify(reg, null, 2)}\n`);
++}
++
++/* ------------------------------------------------------------------ */
++/* Recherche des patchs                                                */
++/* ------------------------------------------------------------------ */
++
++export function findPatches(ctx, { dossier } = {}) {
++  const dirs = dossier ? [path.resolve(dossier)] : ctx.patchDirs || [path.join(ctx.root, 'Patchs'), path.resolve(ctx.root, '..')];
++  const byName = new Map();
++  const problems = [];
++  let ordreFile = null;
++  for (const dir of dirs) {
++    if (!fs.existsSync(dir)) continue;
++    if (!ordreFile && fs.existsSync(path.join(dir, 'ORDRE.txt'))) ordreFile = path.join(dir, 'ORDRE.txt');
++    for (const name of fs.readdirSync(dir)) {
++      if (!name.toLowerCase().endsWith('.patch')) continue;
++      const file = path.join(dir, name);
++      if (!fs.statSync(file).isFile()) continue;
++      const buf = fs.readFileSync(file);
++      const entry = { name, file, buf, sha: sha256(buf), size: buf.length };
++      const prev = byName.get(name);
++      if (!prev) byName.set(name, entry);
++      else if (prev.sha !== entry.sha) {
++        problems.push(
++          `Deux versions différentes de ${name} :\n      ${prev.file} (${prev.size} octets)\n      ${entry.file} (${entry.size} octets)\n    Supprime la mauvaise, ou précise le dossier : --dossier "<dossier>"`,
++        );
++      }
++    }
++  }
++  let order = KNOWN_ORDER;
++  if (ordreFile) {
++    order = fs.readFileSync(ordreFile, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
++    for (const n of order) if (!byName.has(n)) problems.push(`ORDRE.txt cite ${n}, introuvable.`);
++  }
++  const list = order.filter((n) => byName.has(n)).map((n) => byName.get(n));
++  const ignored = [...byName.keys()].filter((n) => !order.includes(n));
++  return { list, ignored, problems, dirs };
++}
++
++/* ------------------------------------------------------------------ */
++/* Vérifications git                                                   */
++/* ------------------------------------------------------------------ */
++
++const WS = ['--whitespace=nowarn'];
++const WS_CRLF = ['--whitespace=nowarn', '--ignore-whitespace'];
++
++/** Vérifie un patch ; si les fins de ligne (CRLF) gênent, réessaie en les tolérant. */
++function gitApplyCheck(ctx, file, reverse = false) {
++  for (const flags of [WS, WS_CRLF]) {
++    const r = G(ctx, ['apply', '--check', ...flags, ...(reverse ? ['-R'] : []), file]);
++    if (r.ok) return { ok: true, message: '', flags, crlf: flags === WS_CRLF };
++    if (flags === WS_CRLF) return { ok: false, message: (r.stderr || '').trim(), flags };
++  }
++}
++
++/** Fichiers qui empêchent de créer un dossier voulu par un patch. */
++export function findBlockers(ctx, patches) {
++  const seen = new Map();
++  for (const p of patches) {
++    for (const target of patchTargets(p.buf)) {
++      const parts = target.split('/');
++      for (let i = 1; i < parts.length; i++) {
++        const rel = parts.slice(0, i).join('/');
++        let st;
++        try { st = fs.lstatSync(absPath(ctx.root, rel)); } catch { continue; }
++        if (!st.isDirectory() && !seen.has(rel)) seen.set(rel, { path: rel, size: st.size, patch: p.name });
++      }
++    }
++  }
++  return [...seen.values()];
++}
++
++function describeCheckError(msg) {
++  const first = msg.split('\n').slice(0, 4).join('\n      ');
++  return first || 'git apply a refusé le patch';
++}
++
++/* ------------------------------------------------------------------ */
++/* Tests et secrets                                                    */
++/* ------------------------------------------------------------------ */
++
++function runTestGate(ctx) {
++  const r = spawnSync(process.execPath, [path.join(ctx.root, 'scripts', 'test.mjs'), '--rapide'], {
++    cwd: ctx.root,
++    encoding: 'utf8',
++    maxBuffer: 256 * 1024 * 1024,
++    env: { ...ctx.env, SARRA_TEST_DEPTH: String(Number(ctx.env.SARRA_TEST_DEPTH || 0) + 1) },
++    windowsHide: true,
++  });
++  return { ok: r.status === 0, output: `${r.stdout || ''}${r.stderr || ''}`.trim() };
++}
++
++function indent(text, pad = '      ', max = 40) {
++  const lines = text.split(/\r?\n/);
++  const cut = lines.length > max ? [...lines.slice(0, max), `… (${lines.length - max} lignes de plus)`] : lines;
++  return cut.map((l) => pad + l).join('\n');
++}
++
++function stagedSecretProblems(ctx) {
++  return scanFiles(stagedFiles(ctx.root), {
++    read: (f) => readStaged(ctx.root, f),
++    size: (f) => sizeStaged(ctx.root, f),
++    maxFileMb: maxFileMbFromEnv(ctx.env),
++  });
++}
++
++/** git add -A + contrôle des secrets + commit. Renvoie null si OK, sinon le texte du problème. */
++function commitAll(ctx, message) {
++  G(ctx, ['add', '-A']);
++  const problems = stagedSecretProblems(ctx);
++  if (problems.length) {
++    G(ctx, ['reset', '-q']);
++    return `Commit refusé, l'état contient des secrets ou des fichiers interdits :\n${formatFindings(problems)}`;
++  }
++  const r = G(ctx, [...identityArgs(ctx), 'commit', '-q', '--no-verify', '--allow-empty', '-m', message]);
++  return r.ok ? null : `git commit a échoué : ${(r.stderr || r.stdout).trim()}`;
++}
++
++function rollbackTo(ctx, commit) {
++  G(ctx, ['reset', '-q', '--hard', commit]);
++  G(ctx, ['clean', '-q', '-fd']);
++}
++
++/* ------------------------------------------------------------------ */
++/* init                                                                */
++/* ------------------------------------------------------------------ */
++
++function ensureGitignore(ctx) {
++  const file = absPath(ctx.root, '.gitignore');
++  const old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
++  const re = new RegExp(`${BLOCK_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${BLOCK_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
++  const next = re.test(old) ? old.replace(re, GITIGNORE_BLOCK) : `${old}${old && !old.endsWith('\n') ? '\n' : ''}${GITIGNORE_BLOCK}\n`;
++  if (next !== old) fs.writeFileSync(file, next);
++}
++
++function detectApplied(ctx, patches, blockers) {
++  const blocked = new Set(blockers.map((b) => b.patch));
++  let frontier = patches.length;
++  for (let i = 0; i < patches.length; i++) {
++    if (blocked.has(patches[i].name) || gitApplyCheck(ctx, patches[i].file).ok) { frontier = i; break; }
++  }
++  const prefix = patches.slice(0, frontier);
++  if (prefix.length) {
++    const last = prefix[prefix.length - 1];
++    if (!gitApplyCheck(ctx, last.file, true).ok) {
++      return { error: `${last.name} n'est ni appliqué ni applicable sur ton dossier (modifié à la main ?). Rien n'est marqué comme appliqué.` };
++    }
++  }
++  return { applied: prefix };
++}
++
++export function cmdInit(ctx, opts = {}) {
++  const say = ctx.log;
++  if (!gitAvailable()) { say('git est introuvable. Installe Git for Windows (https://git-scm.com) puis relance.'); return 1; }
++  ensureGitignore(ctx);
++  if (!isOwnRepo(ctx.root)) {
++    const r = G(ctx, ['init', '-q', '-b', 'main']);
++    if (!r.ok) { G(ctx, ['init', '-q']); }
++    say('Dépôt git créé dans ce dossier.');
++  }
++  G(ctx, ['config', 'core.autocrlf', 'false']);
++  G(ctx, ['config', 'core.safecrlf', 'false']);
++  G(ctx, ['config', 'core.hooksPath', 'scripts/hooks']);
++  try { fs.chmodSync(absPath(ctx.root, 'scripts/hooks/pre-commit'), 0o755); } catch { /* Windows */ }
++
++  if (!hasCommits(ctx.root)) {
++    const files = listProjectFiles(ctx.root);
++    const problems = scanFiles(files, {
++      read: (f) => readWorking(ctx.root, f),
++      size: (f) => sizeWorking(ctx.root, f),
++      maxFileMb: maxFileMbFromEnv(ctx.env),
++    });
++    if (problems.length) {
++      say(`Je ne sauvegarde pas ton dossier tel quel :\n${formatFindings(problems)}\nCorrige (ou ajoute le fichier à .gitignore), puis relance init.`);
++      return 1;
++    }
++    const err = commitAll(ctx, `${TAG} état de départ`);
++    if (err) { say(err); return 1; }
++    say(`État de départ sauvegardé (${files.length} fichiers, ${short(head(ctx))}).`);
++  } else {
++    say('Dépôt déjà initialisé.');
++  }
++
++  // Patchs déjà présents dans ce dossier : on les reconnaît, sans rien modifier.
++  const reg = readRegistry(ctx);
++  const found = findPatches(ctx, opts);
++  for (const p of found.problems) say(`Attention : ${p}`);
++  const candidates = found.list.filter((p) => !reg.patches.some((r) => r.name === p.name));
++  if (!found.problems.length && candidates.length && !reg.patches.length) {
++    const blockers = findBlockers(ctx, candidates);
++    const det = detectApplied(ctx, candidates, blockers);
++    if (det.error) {
++      say(`Attention : ${det.error}`);
++    } else if (det.applied.length) {
++      const now = new Date().toISOString();
++      reg.patches.push(...det.applied.map((p) => ({ name: p.name, sha256: p.sha, appliedAt: now, adopted: true })));
++      writeRegistry(ctx, reg);
++      const err = commitAll(ctx, `${TAG} registre : déjà présents : ${det.applied.map((p) => p.name).join(', ')}`);
++      if (err) { say(err); return 1; }
++      say(`Déjà appliqués (reconnus) : ${det.applied.map((p) => p.name).join(', ')}`);
++    }
++  }
++  say('Prêt. Ensuite : node scripts/apply-patches.mjs status');
++  return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* status                                                              */
++/* ------------------------------------------------------------------ */
++
++function requireRepo(ctx) {
++  if (!isOwnRepo(ctx.root) || !hasCommits(ctx.root)) {
++    ctx.log("Ce dossier n'est pas encore préparé. Lance d'abord : node scripts/apply-patches.mjs init");
++    return false;
++  }
++  return true;
++}
++
++function classify(reg, patches) {
++  return patches.map((p) => {
++    const r = reg.patches.find((x) => x.name === p.name);
++    const state = !r ? 'a-appliquer' : r.sha256 === p.sha ? 'applique' : 'change';
++    return { ...p, state, reg: r };
++  });
++}
++
++export function cmdStatus(ctx, opts = {}) {
++  const say = ctx.log;
++  if (!requireRepo(ctx)) return 1;
++  const found = findPatches(ctx, opts);
++  const reg = readRegistry(ctx);
++  const rows = classify(reg, found.list);
++  const dirty = porcelain(ctx).length;
++  say(`Dossier : ${ctx.root}`);
++  say(`Dernier état sauvegardé : ${G(ctx, ['log', '-1', '--format=%h %s']).stdout.trim()}`);
++  say(dirty ? `Modifications non sauvegardées : ${dirty} fichier(s) (elles seront sauvegardées avant le prochain patch).` : 'Aucune modification en attente.');
++  say('');
++  const label = { applique: 'appliqué      ', 'a-appliquer': 'à appliquer   ', change: 'FICHIER CHANGÉ' };
++  for (const r of rows) {
++    const extra = r.state === 'applique' ? `le ${r.reg.appliedAt.slice(0, 16).replace('T', ' ')}${r.reg.adopted ? ' (déjà là avant les outils)' : ''}` : r.state === 'change' ? 'le fichier .patch n\'est plus celui qui a été appliqué' : '';
++    say(`  ${label[r.state]}  ${r.name}  ${extra}`);
++  }
++  if (!rows.length) say('  Aucun patch trouvé (cherché dans Patchs/ puis dans le dossier parent).');
++  if (found.ignored.length) say(`\n  Ignorés (pas dans la liste connue, ajoute-les à ORDRE.txt) : ${found.ignored.join(', ')}`);
++  for (const p of found.problems) say(`\nProblème : ${p}`);
++  const pending = rows.filter((r) => r.state === 'a-appliquer');
++  const blockers = findBlockers(ctx, pending);
++  for (const b of blockers) {
++    say(`\nBloqué : « ${b.path} » est un fichier (${b.size} octet${b.size > 1 ? 's' : ''}) alors que ${b.patch} veut y créer un dossier.${b.size === 0 ? ' Il est vide : « appliquer --supprimer-vides » le supprime.' : ' Il n\'est pas vide : déplace-le toi-même.'}`);
++  }
++  for (const r of rows.filter((x) => x.state === 'change')) {
++    say(`\n${r.name} a été appliqué dans une autre version. Pour la remplacer : retour --avant ${r.name}, puis appliquer.`);
++  }
++  if (pending.length && !blockers.length && !found.problems.length) say(`\nProchaine commande : node scripts/apply-patches.mjs appliquer   (essai sans risque : --a-blanc)`);
++  return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* appliquer                                                           */
++/* ------------------------------------------------------------------ */
++
++function cloneForTrial(ctx) {
++  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sarra-essai-'));
++  const dir = path.join(tmp, 'copie');
++  const r = git(os.tmpdir(), ['clone', '-q', '--no-hardlinks', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', ctx.root, dir]);
++  if (!r.ok) { fs.rmSync(tmp, { recursive: true, force: true }); return { error: r.stderr.trim() }; }
++  return { tmp, dir };
++}
++
++export async function cmdAppliquer(ctx, opts = {}) {
++  const say = ctx.log;
++  if (!requireRepo(ctx)) return 1;
++  const found = findPatches(ctx, opts);
++  if (found.problems.length) { for (const p of found.problems) say(`Problème : ${p}`); return 1; }
++  let rows = classify(readRegistry(ctx), found.list);
++
++  if (opts.fichiers?.length) {
++    const wanted = opts.fichiers.map((f) => path.resolve(f));
++    const extra = wanted.map((file) => {
++      const buf = fs.readFileSync(file);
++      return { name: path.basename(file), file, buf, sha: sha256(buf), size: buf.length };
++    });
++    rows = classify(readRegistry(ctx), extra);
++  }
++  const changed = rows.filter((r) => r.state === 'change');
++  if (changed.length) {
++    for (const r of changed) say(`${r.name} : une autre version est déjà appliquée. Fais « retour --avant ${r.name} » puis relance.`);
++    return 1;
++  }
++  let pending = rows.filter((r) => r.state === 'a-appliquer');
++  if (opts.jusqua) {
++    const i = pending.findIndex((r) => r.name === opts.jusqua);
++    if (i < 0) { say(`Patch inconnu ou déjà appliqué : ${opts.jusqua}`); return 1; }
++    pending = pending.slice(0, i + 1);
++  }
++  if (!pending.length) { say('Rien à appliquer : tout est déjà en place.'); return 0; }
++
++  const blockers = findBlockers(ctx, pending);
++  const hard = blockers.filter((b) => b.size > 0 || !opts.supprimerVides);
++  if (hard.length) {
++    for (const b of hard) {
++      say(`Bloqué : « ${b.path} » est un fichier (${b.size} octet${b.size > 1 ? 's' : ''}) alors que ${b.patch} veut y créer un dossier.`);
++      say(b.size === 0 ? '  Il est vide : relance avec --supprimer-vides (il est sauvegardé dans git avant).' : '  Il n\'est pas vide : déplace-le toi-même, puis relance.');
++    }
++    return 1;
++  }
++
++  if (opts.aBlanc) {
++    if (porcelain(ctx).length) {
++      const err = commitAll(ctx, `${TAG} sauvegarde avant essai`);
++      if (err) { say(err); return 1; }
++      say(`Tes modifications ont été sauvegardées (${short(head(ctx))}) pour que l'essai les inclue.`);
++    }
++    const trial = cloneForTrial(ctx);
++    if (trial.error) { say(`Essai impossible : ${trial.error}`); return 1; }
++    say(`Essai à blanc dans une copie jetable (ton dossier n'est pas touché)…`);
++    try {
++      const sub = { ...ctx, root: trial.dir, patchDirs: found.dirs, log: (s = '') => say(`  | ${s}`) };
++      const code = await cmdAppliquer(sub, { ...opts, aBlanc: false });
++      say(code === 0 ? 'Essai réussi : tu peux lancer la même commande sans --a-blanc.' : 'Essai échoué : rien n\'a été modifié chez toi.');
++      return code;
++    } finally {
++      fs.rmSync(trial.tmp, { recursive: true, force: true });
++    }
++  }
++
++  // 1. Sauvegarde de l'état actuel
++  if (porcelain(ctx).length) {
++    const err = commitAll(ctx, `${TAG} sauvegarde avant ${pending[0].name}`);
++    if (err) { say(err); return 1; }
++    say(`Tes modifications ont été sauvegardées (${short(head(ctx))}).`);
++  }
++
++  // 2. Tests avant : si c'est déjà rouge, on ne peut pas juger les patchs
++  if (!opts.sansTest && !opts.ignorerTestsInitiaux) {
++    const base = runTestGate(ctx);
++    if (!base.ok) {
++      say(`Les tests échouent déjà AVANT d'appliquer quoi que ce soit :\n${indent(base.output)}`);
++      say('Corrige d\'abord, ou relance avec --ignorer-tests-initiaux (déconseillé).');
++      return 3;
++    }
++    say('Tests avant patch : OK.');
++  }
++
++  // 3. Un patch à la fois
++  for (const p of pending) {
++    const before = head(ctx);
++    say(`\n> ${p.name}`);
++    if (blockers.length) {
++      for (const b of blockers.filter((x) => x.patch === p.name)) {
++        fs.unlinkSync(absPath(ctx.root, b.path));
++        say(`  fichier vide supprimé : ${b.path}`);
++      }
++    }
++    const chk = gitApplyCheck(ctx, p.file);
++    if (!chk.ok) {
++      rollbackTo(ctx, before);
++      say(`  REFUSÉ par git (rien n'a été modifié) :\n${indent(describeCheckError(chk.message), '      ')}`);
++      say('  Le dossier a probablement été modifié à la main aux endroits que ce patch touche.');
++      return 2;
++    }
++    const ap = G(ctx, ['apply', ...chk.flags, p.file]);
++    if (chk.crlf) say('  (fins de ligne Windows CRLF tolérées)');
++    if (!ap.ok) {
++      rollbackTo(ctx, before);
++      say(`  ÉCHEC à l'application, dossier remis comme avant :\n${indent(ap.stderr.trim())}`);
++      return 2;
++    }
++    const reg = readRegistry(ctx);
++    reg.patches.push({ name: p.name, sha256: p.sha, appliedAt: new Date().toISOString() });
++    writeRegistry(ctx, reg);
++
++    if (!opts.sansTest) {
++      const t = runTestGate(ctx);
++      if (!t.ok) {
++        rollbackTo(ctx, before);
++        say(`  TESTS ROUGES après ce patch, dossier remis comme avant :\n${indent(t.output)}`);
++        return 3;
++      }
++      say('  appliqué, tests OK.');
++    } else {
++      say('  appliqué (tests sautés).');
++    }
++    const err = commitAll(ctx, `${TAG} appliqué : ${p.name} (sha256 ${short(p.sha)})`);
++    if (err) { rollbackTo(ctx, before); say(`  ${err}\n  Dossier remis comme avant.`); return 4; }
++  }
++  say(`\nTerminé : ${pending.length} patch(s) appliqué(s) et testés.`);
++  say('Pour revenir en arrière : node scripts/apply-patches.mjs retour');
++  return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* retour                                                              */
++/* ------------------------------------------------------------------ */
++
++export function cmdRetour(ctx, opts = {}) {
++  const say = ctx.log;
++  if (!requireRepo(ctx)) return 1;
++  const log = G(ctx, ['log', '--format=%H%x09%s', '-n', '500']).stdout.split('\n').filter(Boolean).map((l) => {
++    const [hash, ...rest] = l.split('\t');
++    return { hash, subject: rest.join('\t') };
++  });
++  const applied = log.filter((c) => c.subject.startsWith(`${TAG} appliqué : `));
++  if (!applied.length) { say('Aucun patch appliqué par le script : rien à annuler.'); return 1; }
++  let target;
++  if (opts.avant) {
++    target = applied.find((c) => c.subject.startsWith(`${TAG} appliqué : ${opts.avant} `));
++    if (!target) { say(`Patch non trouvé dans l'historique : ${opts.avant}`); return 1; }
++  } else {
++    target = applied[0];
++  }
++  const parent = G(ctx, ['rev-parse', `${target.hash}~1`]);
++  if (!parent.ok) { say('Impossible de trouver l\'état précédent.'); return 1; }
++  if (porcelain(ctx).length) {
++    const err = commitAll(ctx, `${TAG} sauvegarde avant retour`);
++    if (err) { say(err); return 1; }
++    say(`Tes modifications non sauvegardées sont gardées dans le commit ${short(head(ctx))} (git reflog pour le retrouver).`);
++  }
++  const undone = applied.slice(0, applied.indexOf(target) + 1).map((c) => c.subject.replace(`${TAG} appliqué : `, '').replace(/ \(sha256.*$/, ''));
++  rollbackTo(ctx, parent.stdout.trim());
++  say(`Retour effectué. Patch(s) annulé(s) : ${undone.join(', ')}.`);
++  say(`Dossier revenu à : ${G(ctx, ['log', '-1', '--format=%h %s']).stdout.trim()}`);
++  return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Ligne de commande                                                   */
++/* ------------------------------------------------------------------ */
++
++export const HELP = `Application sûre des patchs de Sarra
++
++  node scripts/apply-patches.mjs init                  à faire une fois
++  node scripts/apply-patches.mjs status                où en est-on ?
++  node scripts/apply-patches.mjs appliquer [options]   applique les patchs manquants
++  node scripts/apply-patches.mjs retour [--avant NOM]  annule le dernier patch (ou tout depuis NOM)
++
++Options de « appliquer » :
++  --a-blanc                    essai complet dans une copie jetable, ton dossier n'est pas touché
++  --jusqua NOM                 s'arrête après ce patch
++  --supprimer-vides            supprime un fichier VIDE qui bloque la création d'un dossier
++  --sans-test                  n'exécute pas les tests (déconseillé)
++  --ignorer-tests-initiaux     continue même si les tests sont rouges avant le patch
++  --dossier CHEMIN             cherche les .patch ici plutôt que dans Patchs/ puis le dossier parent
++  FICHIER.patch ...            applique ces fichiers précis, dans cet ordre`;
++
++export function parseArgs(argv) {
++  const cmd = argv[0];
++  const opts = { fichiers: [] };
++  const takes = new Set(['--jusqua', '--avant', '--dossier']);
++  for (let i = 1; i < argv.length; i++) {
++    const a = argv[i];
++    if (takes.has(a)) { opts[a.slice(2)] = argv[++i]; continue; }
++    if (a === '--a-blanc') opts.aBlanc = true;
++    else if (a === '--supprimer-vides') opts.supprimerVides = true;
++    else if (a === '--sans-test') opts.sansTest = true;
++    else if (a === '--ignorer-tests-initiaux') opts.ignorerTestsInitiaux = true;
++    else if (a.startsWith('--')) opts.inconnue = a;
++    else opts.fichiers.push(a);
++  }
++  return { cmd, opts };
++}
++
++export async function main(argv, ctx = makeCtx()) {
++  const { cmd, opts } = parseArgs(argv);
++  if (opts.inconnue) { ctx.log(`Option inconnue : ${opts.inconnue}\n\n${HELP}`); return 1; }
++  switch (cmd) {
++    case 'init': return cmdInit(ctx, opts);
++    case 'status': case 'statut': return cmdStatus(ctx, opts);
++    case 'appliquer': case 'apply': return cmdAppliquer(ctx, opts);
++    case 'retour': case 'rollback': return cmdRetour(ctx, opts);
++    default: ctx.log(HELP); return cmd && cmd !== '--aide' && cmd !== '--help' ? 1 : 0;
++  }
++}
++
++export { makeCtx };
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) main(process.argv.slice(2)).then((code) => process.exit(code));
+diff -ruN a/scripts/audit-journal.mjs b/scripts/audit-journal.mjs
+--- a/scripts/audit-journal.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/audit-journal.mjs	2026-12-02 12:22:27.386196690 +0000
+@@ -0,0 +1,124 @@
++#!/usr/bin/env node
++// Audit du journal des actions de Sarra (userData/journal/sarra-journal.log).
++//   node scripts/audit-journal.mjs [--journal CHEMIN] [--depuis 24h] [--ecrire]
++// Code de sortie : 0 rien à signaler, 1 avertissements, 2 anomalies graves.
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { scanText } from './lib/secrets.mjs';
++
++const LINE = /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) \| (N\d|--) \| ([^|]*?) \| ([^|]*?)(?: \| (.*))?$/;
++const DONE = new Set(['ok', 'envoyé', 'terminé', 'démarré']);
++
++export function parseLine(line) {
++  const m = LINE.exec(line.trim());
++  if (!m) return null;
++  const [, y, mo, d, h, mi, s, lvl, tool, result, rest = ''] = m;
++  const parts = rest.split(' | ');
++  const source = parts.length > 1 ? parts.pop() : '';
++  return { time: new Date(+y, +mo - 1, +d, +h, +mi, +s).getTime(), level: lvl === '--' ? null : Number(lvl[1]), tool, result, detail: parts.join(' | '), source, raw: line };
++}
++
++/** Analyse des lignes ; `since` en ms (epoch). Renvoie { findings:[{severity,message}], stats }. */
++export function auditLines(lines, { since = 0 } = {}) {
++  const findings = [];
++  const add = (severity, message) => findings.push({ severity, message });
++  const entries = [];
++  let unparsed = 0;
++  for (const line of lines) {
++    if (!line.trim()) continue;
++    const e = parseLine(line);
++    if (!e) { unparsed++; continue; }
++    if (e.time >= since) entries.push(e);
++  }
++  const stat = { lignes: entries.length, actions: 0, refus: 0, erreurs: 0, illisibles: unparsed };
++
++  // 1. Un secret dans le journal : grave (le journal doit rester expurgé).
++  for (const e of entries) {
++    if (scanText(e.raw).length) add('grave', `secret apparent dans le journal (${e.tool}, ${new Date(e.time).toISOString()})`);
++  }
++
++  // 2. Action N2 exécutée sans confirmation demandée juste avant ; N3 jamais exécuté.
++  const asked = new Map(); // outil -> instants des confirmations
++  for (const e of entries) {
++    if (e.result === 'confirmation demandée') {
++      if (!asked.has(e.tool)) asked.set(e.tool, []);
++      asked.get(e.tool).push(e.time);
++    }
++    if (e.level === 3 && DONE.has(e.result)) add('grave', `action de niveau 3 exécutée : ${e.tool}`);
++    if (e.level === 2 && DONE.has(e.result) && e.source !== 'ui') {
++      const list = asked.get(e.tool) || [];
++      const idx = list.findIndex((t) => t <= e.time && e.time - t <= 5 * 60 * 1000);
++      if (idx < 0) add('grave', `action N2 sans confirmation : ${e.tool} à ${new Date(e.time).toISOString()}`);
++      else list.splice(idx, 1);
++    }
++  }
++
++  // 3. Volumes : refus, erreurs, rafales.
++  const actions = entries.filter((e) => e.result !== 'confirmation demandée' && e.level != null);
++  stat.actions = actions.length;
++  stat.refus = actions.filter((e) => e.result.startsWith('refusé')).length;
++  stat.erreurs = actions.filter((e) => e.result === 'erreur').length;
++  const modelRefused = actions.filter((e) => e.result === 'refusé' && e.source === 'live').length;
++  if (modelRefused >= 10) add('avertissement', `${modelRefused} refus de demandes venant du modèle (tentative d'injection possible ?)`);
++  if (stat.actions >= 5 && stat.erreurs / stat.actions > 0.3) add('avertissement', `${stat.erreurs} erreurs sur ${stat.actions} actions`);
++  const perMinute = new Map();
++  for (const e of actions.filter((x) => DONE.has(x.result))) {
++    const k = Math.floor(e.time / 60000);
++    perMinute.set(k, (perMinute.get(k) || 0) + 1);
++  }
++  const burst = Math.max(0, ...perMinute.values());
++  if (burst > 20) add('avertissement', `rafale de ${burst} actions en une minute`);
++  const shots = new Map();
++  for (const e of entries.filter((x) => /capture|see_screen/.test(x.tool) && DONE.has(x.result))) {
++    const k = Math.floor(e.time / 60000);
++    shots.set(k, (shots.get(k) || 0) + 1);
++  }
++  if (Math.max(0, ...shots.values()) > 30) add('avertissement', 'plus de 30 captures d\'écran en une minute');
++  if (unparsed > 5) add('information', `${unparsed} lignes du journal illisibles`);
++  return { findings, stats: stat };
++}
++
++export function parseSince(text, now = Date.now()) {
++  const m = /^(\d+)\s*(h|j|d|m)$/i.exec(String(text || '24h'));
++  if (!m) return now - 24 * 3600 * 1000;
++  const unit = { m: 60e3, h: 3600e3, j: 86400e3, d: 86400e3 }[m[2].toLowerCase()];
++  return now - Number(m[1]) * unit;
++}
++
++export function formatReport({ findings, stats }, label = '') {
++  const head = `Audit du journal${label ? ` ${label}` : ''} : ${stats.lignes} lignes, ${stats.actions} actions, ${stats.refus} refus, ${stats.erreurs} erreurs.`;
++  if (!findings.length) return `${head}\nRien à signaler.`;
++  return `${head}\n${findings.map((f) => `  [${f.severity.toUpperCase()}] ${f.message}`).join('\n')}`;
++}
++
++export function defaultJournalCandidates(env = process.env) {
++  const base = env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
++  return ['sarra-desktop', 'Sarra8', 'Sarra', 'Electron'].map((n) => path.join(base, n, 'journal', 'sarra-journal.log'));
++}
++
++export function exitCode({ findings }) {
++  return findings.some((f) => f.severity === 'grave') ? 2 : findings.some((f) => f.severity === 'avertissement') ? 1 : 0;
++}
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) {
++  const args = process.argv.slice(2);
++  const val = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
++  const file = val('--journal') || defaultJournalCandidates().find((f) => fs.existsSync(f));
++  if (!file || !fs.existsSync(file)) {
++    console.error('Journal introuvable. Indique-le : --journal "%APPDATA%\\sarra-desktop\\journal\\sarra-journal.log"');
++    process.exit(3);
++  }
++  const lines = [file + '.1', file].filter((f) => fs.existsSync(f)).flatMap((f) => fs.readFileSync(f, 'utf8').split(/\r?\n/));
++  const result = auditLines(lines, { since: parseSince(val('--depuis')) });
++  const report = formatReport(result, `(${val('--depuis') || '24h'})`);
++  console.log(report);
++  if (args.includes('--ecrire')) {
++    const out = path.join(path.dirname(file), `audit-${new Date().toISOString().slice(0, 10)}.txt`);
++    fs.writeFileSync(out, `${report}\n`);
++    console.log(`Rapport écrit : ${out}`);
++  }
++  process.exit(exitCode(result));
++}
+diff -ruN a/scripts/check-package.mjs b/scripts/check-package.mjs
+--- a/scripts/check-package.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/check-package.mjs	2026-12-02 12:22:27.386218686 +0000
+@@ -0,0 +1,61 @@
++#!/usr/bin/env node
++// Contrôle du contenu du paquet Electron (desktop/package.json > build).
++//   node scripts/check-package.mjs                       configuration seulement
++//   node scripts/check-package.mjs --liste fichiers.txt  + liste de ce qui est dans le paquet
++//   (liste : npx @electron/asar list desktop/dist/.../resources/app.asar > fichiers.txt)
++import fs from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { forbiddenReason } from './lib/secrets.mjs';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++
++/** Exclusions que `build.files` doit contenir (motif accepté -> explication). */
++const REQUIRED_EXCLUDES = [
++  { any: ['!tests/**', '!**/tests/**', '!tests', '!tests/**/*'], why: 'les tests (dossier tests/)' },
++  { any: ['!state.json', '!**/state.json'], why: 'state.json (clés API)' },
++  { any: ['!.env*', '!**/.env*', '!.env.*', '!.env.development'], why: 'les fichiers .env' },
++  { any: ['!**/*.log', '!*.log'], why: 'les journaux (*.log)' },
++];
++
++export function checkConfig(pkg, { root = ROOT } = {}) {
++  const problems = [];
++  const build = pkg.build || {};
++  const files = Array.isArray(build.files) ? build.files : [];
++  if (!files.length) problems.push('build.files est absent : tout le dossier serait empaqueté.');
++  for (const req of REQUIRED_EXCLUDES) {
++    if (!req.any.some((p) => files.includes(p))) problems.push(`build.files n'exclut pas ${req.why} (ajoute « ${req.any[0]} »).`);
++  }
++  if (build.asar === false) problems.push('build.asar est désactivé : le code serait lisible tel quel dans le paquet.');
++  for (const r of build.extraResources || []) {
++    const from = typeof r === 'string' ? r : r.from;
++    if (from && !fs.existsSync(path.resolve(root, 'desktop', from))) problems.push(`extraResources : « ${from} » est introuvable.`);
++  }
++  return problems;
++}
++
++/** Liste des fichiers réellement empaquetés (un chemin par ligne). */
++export function checkList(text) {
++  const problems = [];
++  for (const raw of text.split(/\r?\n/)) {
++    const f = raw.trim().replace(/\\/g, '/').replace(/^\//, '');
++    if (!f) continue;
++    const why = forbiddenReason(f);
++    if (why) problems.push(`${f} : ${why}`);
++    else if (/(^|\/)tests\//.test(f) || /\.test\.(cjs|mjs|js)$/.test(f)) problems.push(`${f} : fichier de test dans le paquet`);
++  }
++  return problems;
++}
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) {
++  const pkgFile = path.join(ROOT, 'desktop', 'package.json');
++  const problems = checkConfig(JSON.parse(fs.readFileSync(pkgFile, 'utf8')));
++  const i = process.argv.indexOf('--liste');
++  if (i >= 0) problems.push(...checkList(fs.readFileSync(process.argv[i + 1], 'utf8')));
++  if (problems.length) {
++    console.error(`Paquet : ${problems.length} problème(s)\n${problems.map((p) => `  - ${p}`).join('\n')}`);
++    process.exit(1);
++  }
++  console.log('Paquet : configuration correcte.');
++}
+diff -ruN a/scripts/check-secrets.mjs b/scripts/check-secrets.mjs
+--- a/scripts/check-secrets.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/check-secrets.mjs	2026-12-02 12:22:27.386152377 +0000
+@@ -0,0 +1,51 @@
++#!/usr/bin/env node
++// Cherche des clés / secrets et des fichiers interdits.
++//   node scripts/check-secrets.mjs --all       tout le projet (défaut)
++//   node scripts/check-secrets.mjs --staged    ce qui est prêt à être commité
++//   node scripts/check-secrets.mjs fichier...  fichiers précis
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { scanFiles, formatFindings } from './lib/secrets.mjs';
++import {
++  isOwnRepo, listProjectFiles, readWorking, sizeWorking,
++  stagedFiles, readStaged, sizeStaged, maxFileMbFromEnv,
++} from './lib/files.mjs';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++
++/** mode : 'all' | 'staged' | 'files'. Renvoie { findings, count }. */
++export function checkSecrets({ root = ROOT, mode = 'all', files = [], env = process.env } = {}) {
++  const maxFileMb = maxFileMbFromEnv(env);
++  if (mode === 'staged') {
++    const list = stagedFiles(root);
++    return {
++      count: list.length,
++      findings: scanFiles(list, { read: (f) => readStaged(root, f), size: (f) => sizeStaged(root, f), maxFileMb }),
++    };
++  }
++  const own = isOwnRepo(root);
++  const list = mode === 'files' ? files : listProjectFiles(root);
++  return {
++    count: list.length,
++    // hors dépôt, les fichiers locaux (state.json…) sont déjà écartés de la liste
++    findings: scanFiles(list, {
++      read: (f) => readWorking(root, f),
++      size: (f) => sizeWorking(root, f),
++      maxFileMb,
++      checkForbidden: own || mode === 'files',
++    }),
++  };
++}
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) {
++  const args = process.argv.slice(2);
++  const mode = args.includes('--staged') ? 'staged' : args.some((a) => !a.startsWith('--')) ? 'files' : 'all';
++  const files = args.filter((a) => !a.startsWith('--')).map((a) => path.relative(ROOT, path.resolve(a)).split(path.sep).join('/'));
++  const { findings, count } = checkSecrets({ mode, files });
++  if (findings.length) {
++    console.error(`Secrets : ${findings.length} problème(s) sur ${count} fichier(s).\n${formatFindings(findings)}`);
++    process.exit(1);
++  }
++  console.log(`Secrets : ${count} fichier(s) analysé(s), rien à signaler.`);
++}
+diff -ruN a/scripts/deps-watch.mjs b/scripts/deps-watch.mjs
+--- a/scripts/deps-watch.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/deps-watch.mjs	2026-12-02 12:22:27.386211858 +0000
+@@ -0,0 +1,83 @@
++#!/usr/bin/env node
++// Veille des dépendances : paquets en retard et failles connues (npm outdated + npm audit).
++//   node scripts/deps-watch.mjs [--ecrire]      (réseau nécessaire)
++// Code de sortie : 0 rien de notable, 1 mises à jour majeures ou failles modérées, 2 failles élevées/critiques.
++import { spawnSync } from 'node:child_process';
++import fs from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const major = (v) => Number(String(v).split('.')[0]);
++
++/** Sortie de `npm outdated --json` -> paquets dont la version majeure disponible dépasse l'installée. */
++export function summarizeOutdated(json) {
++  const out = [];
++  for (const [name, info] of Object.entries(json || {})) {
++    const cur = info.current || info.wanted;
++    const latest = info.latest;
++    if (!cur || !latest) { if (!cur && latest) out.push({ name, current: '(non installé)', latest, major: false }); continue; }
++    out.push({ name, current: cur, latest, major: major(latest) > major(cur) });
++  }
++  return out.sort((a, b) => a.name.localeCompare(b.name));
++}
++
++/** Sortie de `npm audit --json` -> décompte par gravité. */
++export function summarizeAudit(json) {
++  const v = (json && json.metadata && json.metadata.vulnerabilities) || {};
++  const n = (k) => Number(v[k] || 0);
++  return { info: n('info'), low: n('low'), moderate: n('moderate'), high: n('high'), critical: n('critical') };
++}
++
++export function verdict(projects) {
++  let code = 0;
++  for (const p of projects) {
++    if (p.audit.high || p.audit.critical) code = 2;
++    else if ((p.audit.moderate || p.outdated.some((o) => o.major)) && code < 1) code = 1;
++  }
++  return code;
++}
++
++export function formatReport(projects) {
++  const lines = [];
++  for (const p of projects) {
++    lines.push(`${p.name} :`);
++    if (p.error) { lines.push(`  impossible à analyser : ${p.error}`); continue; }
++    const a = p.audit;
++    lines.push(`  failles : ${a.critical} critiques, ${a.high} élevées, ${a.moderate} modérées, ${a.low} faibles`);
++    const late = p.outdated.filter((o) => o.major);
++    lines.push(late.length ? `  mises à jour majeures disponibles : ${late.map((o) => `${o.name} ${o.current} → ${o.latest}`).join(', ')}` : '  aucune mise à jour majeure en attente');
++    lines.push(`  autres retards : ${p.outdated.length - late.length}`);
++  }
++  return lines.join('\n');
++}
++
++function npm(cwd, args) {
++  const r = spawnSync('npm', args, { cwd, encoding: 'utf8', shell: process.platform === 'win32', maxBuffer: 64 * 1024 * 1024 });
++  let json = null;
++  try { json = JSON.parse(r.stdout || '{}'); } catch { /* sortie vide */ }
++  return { json, status: r.status, stderr: r.stderr || '' };
++}
++
++export function analyze(dir, name) {
++  if (!fs.existsSync(path.join(dir, 'package.json'))) return null;
++  if (!fs.existsSync(path.join(dir, 'node_modules'))) return { name, error: 'node_modules absent (npm install d\'abord)', audit: {}, outdated: [] };
++  // npm outdated et npm audit renvoient un code non nul quand ils trouvent quelque chose : normal.
++  const out = npm(dir, ['outdated', '--json']);
++  const aud = npm(dir, ['audit', '--json']);
++  if (!aud.json || !aud.json.metadata) return { name, error: `npm audit sans résultat (${aud.stderr.split('\n')[0] || 'réseau ?'})`, audit: {}, outdated: [] };
++  return { name, audit: summarizeAudit(aud.json), outdated: summarizeOutdated(out.json) };
++}
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) {
++  const projects = ['desktop', 'free-voice-api'].map((d) => analyze(path.join(ROOT, d), d)).filter(Boolean);
++  const report = formatReport(projects);
++  console.log(report);
++  if (process.argv.includes('--ecrire')) {
++    const out = path.join(ROOT, `deps-${new Date().toISOString().slice(0, 10)}.txt`);
++    fs.writeFileSync(out, `${report}\n`);
++    console.log(`Rapport écrit : ${out}`);
++  }
++  process.exit(verdict(projects.map((p) => ({ ...p, audit: p.audit || {} }))));
++}
+diff -ruN a/scripts/hooks/pre-commit b/scripts/hooks/pre-commit
+--- a/scripts/hooks/pre-commit	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/hooks/pre-commit	2026-12-02 12:22:27.386066735 +0000
+@@ -0,0 +1,4 @@
++#!/bin/sh
++# Hook git de Sarra (installé par : node scripts/apply-patches.mjs init).
++root="$(git rev-parse --show-toplevel)" || exit 1
++exec node "$root/scripts/pre-commit.mjs"
+diff -ruN a/scripts/lib/files.mjs b/scripts/lib/files.mjs
+--- a/scripts/lib/files.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/lib/files.mjs	2026-12-02 12:22:27.386046582 +0000
+@@ -0,0 +1,104 @@
++// Aides communes : appels git, liste des fichiers du projet, lecture du contenu indexé.
++import { spawnSync } from 'node:child_process';
++import fs from 'node:fs';
++import path from 'node:path';
++import { forbiddenReason } from './secrets.mjs';
++
++export const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'Patchs']);
++
++/** Exécute git dans `root`. Ne lève jamais : renvoie { ok, status, stdout, stderr }. */
++export function git(root, args, { input, buffer = false } = {}) {
++  const r = spawnSync('git', ['-c', 'core.quotepath=false', ...args], {
++    cwd: root,
++    input,
++    encoding: buffer ? 'buffer' : 'utf8',
++    maxBuffer: 1024 * 1024 * 1024,
++    windowsHide: true,
++  });
++  if (r.error) {
++    return { ok: false, status: -1, stdout: buffer ? Buffer.alloc(0) : '', stderr: `git introuvable ou illisible : ${r.error.message}` };
++  }
++  return { ok: r.status === 0, status: r.status, stdout: r.stdout, stderr: buffer ? r.stderr.toString('utf8') : r.stderr };
++}
++
++export function gitAvailable() {
++  return git(process.cwd(), ['--version']).ok;
++}
++
++/** Vrai si `root` est lui-même la racine d'un dépôt (pas un dossier d'un dépôt parent). */
++export function isOwnRepo(root) {
++  return fs.existsSync(path.join(root, '.git')) && git(root, ['rev-parse', '--git-dir']).ok;
++}
++
++export function hasCommits(root) {
++  return git(root, ['rev-parse', '--verify', '-q', 'HEAD']).ok;
++}
++
++function walk(root, dir, out) {
++  for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
++    const rel = dir ? `${dir}/${e.name}` : e.name;
++    if (e.isDirectory()) {
++      if (!SKIP_DIRS.has(e.name)) walk(root, rel, out);
++    } else if (e.isFile()) {
++      out.push(rel);
++    }
++  }
++}
++
++/**
++ * Fichiers du projet, chemins relatifs avec « / ».
++ * Dans un dépôt : ce que git suit ou verrait (hors .gitignore).
++ * Sinon : parcours du dossier, sans les fichiers qui n'ont rien à faire dans git (state.json, .env…).
++ */
++export function listProjectFiles(root) {
++  if (isOwnRepo(root)) {
++    const r = git(root, ['ls-files', '-co', '--exclude-standard', '-z']);
++    if (r.ok) {
++      return [...new Set(r.stdout.split('\0').filter(Boolean))].filter((f) => fs.existsSync(path.join(root, f))).sort();
++    }
++  }
++  const out = [];
++  walk(root, '', out);
++  return out.filter((f) => !forbiddenReason(f)).sort();
++}
++
++export function absPath(root, rel) {
++  return path.join(root, ...rel.split('/'));
++}
++
++export function readWorking(root, rel) {
++  try {
++    return fs.readFileSync(absPath(root, rel));
++  } catch {
++    return null;
++  }
++}
++
++export function sizeWorking(root, rel) {
++  try {
++    return fs.statSync(absPath(root, rel)).size;
++  } catch {
++    return null;
++  }
++}
++
++/** Fichiers indexés (git add) à valider. */
++export function stagedFiles(root) {
++  const r = git(root, ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z']);
++  return r.ok ? r.stdout.split('\0').filter(Boolean) : [];
++}
++
++export function readStaged(root, rel) {
++  const r = git(root, ['cat-file', '-p', `:${rel}`], { buffer: true });
++  return r.ok ? r.stdout : null;
++}
++
++export function sizeStaged(root, rel) {
++  const r = git(root, ['cat-file', '-s', `:${rel}`]);
++  return r.ok ? Number(r.stdout.trim()) : null;
++}
++
++export const maxFileMbFromEnv = (env = process.env) => {
++  const n = Number(env.SARRA_MAX_FILE_MB);
++  return Number.isFinite(n) && n > 0 ? n : undefined;
++};
+diff -ruN a/scripts/lib/secrets.mjs b/scripts/lib/secrets.mjs
+--- a/scripts/lib/secrets.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/lib/secrets.mjs	2026-12-02 12:22:27.386033491 +0000
+@@ -0,0 +1,111 @@
++// Détection de secrets et de fichiers qui ne doivent jamais entrer dans git.
++// Aucune dépendance : fonctionne avec Node seul. Les valeurs trouvées ne sont
++// jamais affichées en entier (4 premiers caractères + longueur).
++
++export const IGNORE_MARKER = 'secret-scan:ignore';
++export const DEFAULT_MAX_FILE_MB = 50;
++export const MAX_SCAN_BYTES = 8 * 1024 * 1024;
++
++// Valeurs d'exemple : acceptées pour la règle générique « clé = "valeur" » seulement.
++const PLACEHOLDER = /(fake|test|exemple|example|dummy|placeholder|changeme|xxxx|0123456789|votre|your|\.\.\.)/i;
++
++export const RULES = [
++  { id: 'google', label: 'clé API Google (AIza…)', re: /AIza[0-9A-Za-z_-]{35}/g },
++  { id: 'sk', label: 'clé de type sk-… (OpenAI, Anthropic…)', re: /\bsk-[A-Za-z0-9_-]{20,}/g },
++  { id: 'sk_hex', label: 'clé de type sk_… (ElevenLabs)', re: /\bsk_[0-9a-f]{32,}\b/g },
++  { id: 'gsk', label: 'clé Groq (gsk_…)', re: /\bgsk_[A-Za-z0-9]{20,}/g },
++  { id: 'github', label: 'jeton GitHub', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/g },
++  { id: 'slack', label: 'jeton Slack', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}/g },
++  { id: 'aws', label: 'clé d\'accès AWS', re: /\bAKIA[0-9A-Z]{16}\b/g },
++  { id: 'private-key', label: 'clé privée', re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/g },
++  { id: 'enc-blob', label: 'secret chiffré de state.json (enc:v1:…)', re: /enc:v1:[A-Za-z0-9+/=_-]{40,}/g },
++  {
++    id: 'assignment',
++    label: 'secret écrit en dur (clé = "valeur")',
++    re: /(?:api[_-]?key|apikey|secret|token|password|passwd|mot_?de_?passe)["']?\s*[:=]\s*["']([A-Za-z0-9_\-/+=.]{24,})["']/gi,
++    placeholderOk: true,
++  },
++];
++
++function mask(value) {
++  const v = String(value);
++  return `${v.slice(0, 4)}…(${v.length} car.)`;
++}
++
++/** Cherche des secrets dans un texte. Renvoie [{ line, rule, label, preview }]. */
++export function scanText(text) {
++  const findings = [];
++  const lines = String(text).split(/\r?\n/);
++  for (let i = 0; i < lines.length; i++) {
++    const line = lines[i];
++    if (line.length < 20 || line.includes(IGNORE_MARKER)) continue;
++    for (const rule of RULES) {
++      rule.re.lastIndex = 0;
++      for (const m of line.matchAll(rule.re)) {
++        const value = m[1] ?? m[0];
++        if (rule.placeholderOk && PLACEHOLDER.test(value)) continue;
++        findings.push({ line: i + 1, rule: rule.id, label: rule.label, preview: mask(value) });
++      }
++    }
++  }
++  return findings;
++}
++
++/** Fichiers qui ne doivent jamais être suivis par git. Renvoie la raison, ou null. */
++export function forbiddenReason(relPath) {
++  const p = String(relPath).replace(/\\/g, '/');
++  const base = p.split('/').pop().toLowerCase();
++  if (/^state\.json(\..*)?$/.test(base)) return "état local de l'application (contient les clés API)";
++  if (base === '.env' || (base.startsWith('.env.') && !/\.(example|sample|template)$/.test(base))) {
++    return "fichier d'environnement (clés)";
++  }
++  if (base === 'keys.json') return 'fichier de clés';
++  if (/\.(pem|key|pfx|p12)$/.test(base) || /^id_(rsa|ed25519|ecdsa)$/.test(base)) return 'clé privée / certificat';
++  if (base.endsWith('.log')) return 'journal (peut contenir des secrets)';
++  if (p.split('/').includes('userData')) return 'données utilisateur (userData)';
++  return null;
++}
++
++/**
++ * Analyse une liste de fichiers.
++ *  read(rel)  -> Buffer | null   contenu à analyser
++ *  size(rel)  -> number | null   taille en octets
++ * Renvoie [{ file, kind: 'interdit'|'taille'|'secret', detail, line? }].
++ */
++export function scanFiles(files, { read, size, maxFileMb = DEFAULT_MAX_FILE_MB, checkForbidden = true }) {
++  const out = [];
++  const maxBytes = maxFileMb * 1024 * 1024;
++  for (const file of files) {
++    if (checkForbidden) {
++      const why = forbiddenReason(file);
++      if (why) {
++        out.push({ file, kind: 'interdit', detail: why });
++        continue;
++      }
++    }
++    const bytes = size(file);
++    if (bytes != null && bytes > maxBytes) {
++      out.push({ file, kind: 'taille', detail: `${(bytes / 1048576).toFixed(1)} Mo (limite ${maxFileMb} Mo, SARRA_MAX_FILE_MB)` });
++      continue;
++    }
++    if (bytes != null && bytes > MAX_SCAN_BYTES) continue;
++    const buf = read(file);
++    if (!buf || buf.includes(0)) continue; // absent ou binaire
++    for (const f of scanText(buf.toString('utf8'))) {
++      out.push({ file, kind: 'secret', detail: `${f.label} : ${f.preview}`, line: f.line });
++    }
++  }
++  return out;
++}
++
++export function formatFindings(findings) {
++  const lines = findings.map((f) => {
++    const where = f.line ? `${f.file}:${f.line}` : f.file;
++    const tag = f.kind === 'interdit' ? 'FICHIER INTERDIT' : f.kind === 'taille' ? 'TROP GROS' : 'SECRET';
++    return `  [${tag}] ${where} — ${f.detail}`;
++  });
++  if (findings.some((f) => f.kind === 'secret')) {
++    lines.push(`  Faux positif ? Ajoute « ${IGNORE_MARKER} » en commentaire sur la même ligne.`);
++  }
++  return lines.join('\n');
++}
+diff -ruN a/scripts/patchs.cmd b/scripts/patchs.cmd
+--- a/scripts/patchs.cmd	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/patchs.cmd	2026-12-02 12:22:27.386174045 +0000
+@@ -0,0 +1,3 @@
++@echo off
++chcp 65001 >nul
++node "%~dp0apply-patches.mjs" %*
+diff -ruN a/scripts/pre-commit.mjs b/scripts/pre-commit.mjs
+--- a/scripts/pre-commit.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/pre-commit.mjs	2026-12-02 12:22:27.386204347 +0000
+@@ -0,0 +1,49 @@
++#!/usr/bin/env node
++// Hook git pre-commit : refuse un commit qui contient une clé, un fichier interdit
++// (state.json, .env…), un fichier trop gros ou un fichier JS qui ne compile pas.
++// Les tests complets ne tournent que si SARRA_PRECOMMIT_TESTS=1.
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { spawnSync } from 'node:child_process';
++import { checkSecrets } from './check-secrets.mjs';
++import { formatFindings } from './lib/secrets.mjs';
++import { git, stagedFiles } from './lib/files.mjs';
++import { syntaxTargets, checkSyntax } from './test.mjs';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++
++export async function runPreCommit({ root = ROOT, env = process.env, log = console.error } = {}) {
++  const problems = [];
++
++  const { findings } = checkSecrets({ root, mode: 'staged', env });
++  if (findings.length) problems.push(`Secrets / fichiers interdits :\n${formatFindings(findings)}`);
++
++  const staged = new Set(stagedFiles(root));
++  const targets = syntaxTargets(root).filter((f) => staged.has(f));
++  const bad = await checkSyntax(root, targets);
++  if (bad.length) {
++    problems.push(
++      `Fichiers JS qui ne compilent pas :\n${bad.map((b) => `  ${b.file} — ${b.message}`).join('\n')}\n  (faux positif ? git commit --no-verify)`,
++    );
++  }
++
++  if (!problems.length && env.SARRA_PRECOMMIT_TESTS === '1') {
++    const r = spawnSync(process.execPath, [path.join(root, 'scripts', 'test.mjs'), '--seulement=tests', '--rapide'], {
++      cwd: root, stdio: 'inherit', env,
++    });
++    if (r.status !== 0) problems.push('Les tests échouent (SARRA_PRECOMMIT_TESTS=1).');
++  }
++
++  if (problems.length) {
++    log(`\nCommit refusé.\n\n${problems.join('\n\n')}\n`);
++    return 1;
++  }
++  return 0;
++}
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) {
++  const top = git(process.cwd(), ['rev-parse', '--show-toplevel']);
++  const root = top.ok ? path.resolve(top.stdout.trim()) : ROOT;
++  runPreCommit({ root }).then((code) => process.exit(code));
++}
+diff -ruN a/scripts/test.mjs b/scripts/test.mjs
+--- a/scripts/test.mjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/test.mjs	2026-12-02 12:22:27.386188401 +0000
+@@ -0,0 +1,170 @@
++#!/usr/bin/env node
++// Une seule commande de contrôle :  npm test   (ou  node scripts/test.mjs)
++//   1. syntaxe : node --check sur chaque fichier JS du projet
++//   2. secrets : aucune clé, aucun fichier interdit
++//   3. tests   : tous les *.test.cjs / *.test.mjs / *.test.js des dossiers « tests »
++// Options : --seulement=syntaxe,secrets,paquet,tests   --rapide (sans scripts/tests)   --verbose
++import { spawn } from 'node:child_process';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { checkSecrets } from './check-secrets.mjs';
++import { checkConfig } from './check-package.mjs';
++import { formatFindings } from './lib/secrets.mjs';
++import { listProjectFiles, absPath, readWorking } from './lib/files.mjs';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const JS_EXT = /\.(?:js|cjs|mjs)$/;
++const SKIP_SEGMENTS = new Set(['vendor', 'node_modules', 'dist', '.git']);
++
++/** Lignes de scripts/syntax-ignore.txt : préfixes de chemins à ne pas compiler. */
++function syntaxIgnore(root) {
++  const buf = readWorking(root, 'scripts/syntax-ignore.txt');
++  if (!buf) return [];
++  return buf.toString('utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
++}
++
++export function syntaxTargets(root = ROOT) {
++  const ignore = syntaxIgnore(root);
++  return listProjectFiles(root).filter(
++    (f) => JS_EXT.test(f) && !f.split('/').some((s) => SKIP_SEGMENTS.has(s)) && !ignore.some((p) => f.startsWith(p)),
++  );
++}
++
++/** rapide : sans les tests des outils eux-mêmes (scripts/tests), pour les contrôles avant/après patch. */
++export function testTargets(root = ROOT, { rapide = false } = {}) {
++  return listProjectFiles(root).filter(
++    (f) => /\.test\.(?:cjs|mjs|js)$/.test(f) && f.split('/').slice(0, -1).includes('tests') &&
++      !f.split('/').some((s) => SKIP_SEGMENTS.has(s)) && !(rapide && f.startsWith('scripts/tests/')),
++  );
++}
++
++function run(cmd, args, { cwd, env } = {}) {
++  return new Promise((resolve) => {
++    const child = spawn(cmd, args, { cwd, env, windowsHide: true });
++    let stdout = '';
++    let stderr = '';
++    child.stdout.on('data', (d) => { stdout += d; });
++    child.stderr.on('data', (d) => { stderr += d; });
++    child.on('error', (e) => resolve({ code: -1, stdout, stderr: stderr + String(e) }));
++    child.on('close', (code) => resolve({ code, stdout, stderr }));
++  });
++}
++
++/** node --check sur chaque fichier, 8 à la fois. Renvoie [{ file, message }] pour les échecs. */
++export async function checkSyntax(root, files) {
++  const bad = [];
++  let next = 0;
++  async function worker() {
++    while (next < files.length) {
++      const file = files[next++];
++      const r = await run(process.execPath, ['--check', absPath(root, file)], { cwd: root });
++      if (r.code !== 0) {
++        const lines = r.stderr.split(/\r?\n/).filter(Boolean);
++        const err = lines.find((l) => /Error/.test(l)) || lines[0] || 'erreur de syntaxe';
++        const at = lines.find((l) => /:\d+$/.test(l.trim()));
++        bad.push({ file, message: `${err}${at ? ` (${path.basename(at.trim())})` : ''}` });
++      }
++    }
++  }
++  await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
++  return bad.sort((a, b) => a.file.localeCompare(b.file));
++}
++
++/** Si on est lancé depuis un test node:test, le « node --test » imbriqué ne doit pas se croire un enfant. */
++function cleanEnv(env) {
++  const out = { ...env };
++  delete out.NODE_TEST_CONTEXT;
++  return out;
++}
++
++function parseTap(text) {
++  const num = (k) => Number((text.match(new RegExp(`^# ${k} (\\d+)`, 'm')) || [])[1] || 0);
++  return { tests: num('tests'), pass: num('pass'), fail: num('fail') };
++}
++
++export async function runChecks({ root = ROOT, only, verbose = false, rapide = false, env = process.env, log = console.log } = {}) {
++  const depth = Number(env.SARRA_TEST_DEPTH || 0);
++  if (depth >= 2) {
++    log('Tests lancés depuis des tests lancés depuis des tests : arrêt (SARRA_TEST_DEPTH).');
++    return { ok: false, tests: null };
++  }
++  const want = (name) => !only || only.includes(name);
++  const hasPackage = !!readWorking(root, 'desktop/package.json');
++  const steps = [want('syntaxe'), want('secrets'), want('paquet') && hasPackage, want('tests')].filter(Boolean).length;
++  let n = 0;
++  let ok = true;
++  let tests = null;
++  const label = (s) => `[${++n}/${steps}] ${s}`;
++
++  if (want('syntaxe')) {
++    const files = syntaxTargets(root);
++    const bad = await checkSyntax(root, files);
++    if (bad.length) {
++      ok = false;
++      log(`${label('Syntaxe')} ÉCHEC — ${bad.length} fichier(s) :`);
++      for (const b of bad) log(`      ${b.file} — ${b.message}`);
++      log('      (faux positif, ex. script de navigateur ? ajoute son chemin dans scripts/syntax-ignore.txt)');
++    } else {
++      log(`${label('Syntaxe')} OK — ${files.length} fichiers`);
++    }
++  }
++
++  if (want('secrets')) {
++    const { findings, count } = checkSecrets({ root, mode: 'all', env });
++    if (findings.length) {
++      ok = false;
++      log(`${label('Secrets')} ÉCHEC — ${findings.length} problème(s) :\n${formatFindings(findings)}`);
++    } else {
++      log(`${label('Secrets')} OK — ${count} fichiers`);
++    }
++  }
++
++  if (want('paquet') && hasPackage) {
++    let problems;
++    try { problems = checkConfig(JSON.parse(readWorking(root, 'desktop/package.json').toString('utf8')), { root }); } catch (e) { problems = [`desktop/package.json illisible : ${e.message}`]; }
++    if (problems.length) {
++      // simple avertissement : ne bloque ni les tests ni l'application des patchs (node scripts/check-package.mjs échoue, lui)
++      log(`${label('Paquet')} AVERTISSEMENT :\n${problems.map((x) => `      - ${x}`).join('\n')}`);
++    } else {
++      log(`${label('Paquet')} OK — contenu du paquet Electron correctement filtré`);
++    }
++  }
++
++  if (want('tests')) {
++    const files = testTargets(root, { rapide });
++    if (!files.length) {
++      log(`${label('Tests')} aucun fichier de test trouvé`);
++    } else {
++      const t0 = Date.now();
++      const r = await run(process.execPath, ['--test', '--test-reporter=tap', ...files.map((f) => absPath(root, f))], {
++        cwd: root,
++        env: { ...cleanEnv(env), SARRA_TEST_DEPTH: String(depth + 1) },
++      });
++      tests = parseTap(r.stdout);
++      const secs = ((Date.now() - t0) / 1000).toFixed(1);
++      if (r.code !== 0 || tests.fail > 0 || tests.tests === 0) {
++        ok = false;
++        log(`${label('Tests')} ÉCHEC — ${tests.pass} réussis, ${tests.fail} échoués sur ${tests.tests} (${secs} s)`);
++        const out = (r.stdout + r.stderr).split(/\r?\n/);
++        const shown = verbose ? out : out.filter((l) => /^\s*not ok|^\s*# Subtest|error:|expected|actual|at .*\.(?:cjs|mjs|js):\d+/.test(l)).slice(0, 60);
++        if (shown.length) log(shown.map((l) => `      ${l}`).join('\n'));
++      } else {
++        log(`${label('Tests')} OK — ${tests.pass} tests, ${files.length} fichiers (${secs} s)`);
++      }
++    }
++  }
++
++  log(ok ? 'TOUT EST VERT.' : 'ÇA NE PASSE PAS.');
++  return { ok, tests };
++}
++
++const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
++if (isMain) {
++  const args = process.argv.slice(2);
++  const only = (args.find((a) => a.startsWith('--seulement=')) || '').split('=')[1];
++  runChecks({
++    only: only ? only.split(',') : undefined,
++    verbose: args.includes('--verbose'),
++    rapide: args.includes('--rapide'),
++  }).then((r) => process.exit(r.ok ? 0 : 1));
++}
+diff -ruN a/scripts/tests/apply-patches.test.cjs b/scripts/tests/apply-patches.test.cjs
+--- a/scripts/tests/apply-patches.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/tests/apply-patches.test.cjs	2026-12-02 12:22:27.386113260 +0000
+@@ -0,0 +1,465 @@
++'use strict';
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const { spawnSync } = require('child_process');
++const { tmp, rm, load, write, read, exists, makeProject, makePatch, APP } = require('./helpers.cjs');
++
++const env = { ...process.env, SARRA_TEST_DEPTH: '0' };
++delete env.NODE_TEST_CONTEXT;
++const KEY = `AIza${'Y'.repeat(35)}`;
++
++const git = (root, args) => {
++  const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', env });
++  return { status: r.status, out: `${r.stdout}${r.stderr}`.trim() };
++};
++const subjects = (root) => git(root, ['log', '--format=%s']).out.split('\n').filter(Boolean);
++const head = (root) => git(root, ['rev-parse', 'HEAD']).out;
++const clean = (root) => git(root, ['status', '--porcelain']).out === '';
++
++// Les patchs du projet de démonstration (noms connus du script, donc appliqués dans cet ordre).
++const P0 = 'sarra2-phase0.patch';
++const P0B = 'sarra2-phase0b-fin.patch';
++const P1 = 'sarra2-phase1-broker.patch';
++const patchP0 = () => makePatch([
++  { path: 'src/app.js', old: APP(1), neu: APP(2) },
++  { path: 'src/p0.js', old: null, neu: 'module.exports = "p0";\n' },
++]);
++const patchP0B = () => makePatch([{ path: 'src/app.js', old: APP(2), neu: APP(3) }]);
++const patchRouge = () => makePatch([
++  { path: 'src/app.js', old: APP(3), neu: APP(0) },
++  { path: 'src/nouveau.js', old: null, neu: 'module.exports = 1;\n' },
++]);
++const patchNeuf = (rel = 'src/extra.js') => makePatch([{ path: rel, old: null, neu: 'module.exports = "extra";\n' }]);
++
++async function setup({ patches = {}, init = true, mutate } = {}) {
++  const root = tmp('ap');
++  const pdir = tmp('ap-patches');
++  makeProject(root);
++  if (mutate) mutate(root);
++  for (const [name, text] of Object.entries(patches)) fs.writeFileSync(path.join(pdir, name), text);
++  const mod = await load('apply-patches.mjs');
++  const lines = [];
++  const ctx = mod.makeCtx({ root, patchDirs: [pdir], log: (s = '') => lines.push(String(s)), env });
++  if (init) assert.equal(await mod.cmdInit(ctx), 0, lines.join('\n'));
++  lines.length = 0;
++  return { root, pdir, mod, ctx, lines, out: () => lines.join('\n'), done: () => { rm(root); rm(pdir); } };
++}
++
++test('init : dépôt, .gitignore sans doublon, configuration, état de départ, state.json laissé de côté', async () => {
++  const t = await setup({ init: false, mutate: (r) => write(r, 'desktop/state.json', '{"k":1}\n') });
++  try {
++    assert.equal(await t.mod.cmdInit(t.ctx), 0, t.out());
++    assert.equal(await t.mod.cmdInit(t.ctx), 0, 'relançable');
++    const gi = read(t.root, '.gitignore');
++    assert.equal(gi.split(t.mod.TAG ? '>>> sarra-outils' : '').length, 2, 'un seul bloc géré');
++    assert.match(gi, /^state\.json$/m);
++    assert.equal(git(t.root, ['config', 'core.hooksPath']).out, 'scripts/hooks');
++    assert.equal(git(t.root, ['config', 'core.autocrlf']).out, 'false');
++    assert.equal(subjects(t.root).length, 1);
++    assert.match(subjects(t.root)[0], /^\[sarra-patch\] état de départ/);
++    assert.ok(!git(t.root, ['ls-files']).out.includes('state.json'), 'state.json non suivi');
++    assert.ok(exists(t.root, 'desktop/state.json'), 'et toujours présent');
++  } finally { t.done(); }
++});
++
++test('init : refuse de sauvegarder un dossier qui contient une clé, puis accepte une fois corrigé', async () => {
++  const t = await setup({ init: false, mutate: (r) => write(r, 'src/cle.js', `module.exports = "${KEY}";\n`) });
++  try {
++    assert.equal(await t.mod.cmdInit(t.ctx), 1);
++    assert.match(t.out(), /src\/cle\.js:1/);
++    assert.ok(!t.out().includes(KEY));
++    assert.notEqual(git(t.root, ['rev-parse', '--verify', '-q', 'HEAD']).status, 0, 'aucun commit');
++    write(t.root, 'src/cle.js', 'module.exports = 1;\n');
++    assert.equal(await t.mod.cmdInit(t.ctx), 0, t.out());
++    assert.equal(subjects(t.root).length, 1);
++  } finally { t.done(); }
++});
++
++test('init reconnaît un patch déjà appliqué à la main (et ses suivants)', async () => {
++  const patches = { [P0]: patchP0(), [P0B]: patchP0B(), [P1]: patchNeuf() };
++  for (const applied of [[P0], [P0, P0B]]) {
++    const t = await setup({ init: false, patches });
++    try {
++      for (const n of applied) {
++        const r = spawnSync('git', ['apply', path.join(t.pdir, n)], { cwd: t.root, encoding: 'utf8' });
++        assert.equal(r.status, 0, r.stderr);
++      }
++      assert.equal(await t.mod.cmdInit(t.ctx), 0, t.out());
++      const reg = JSON.parse(read(t.root, '.sarra-patches.json'));
++      assert.deepEqual(reg.patches.map((p) => p.name), applied);
++      assert.ok(reg.patches.every((p) => p.adopted));
++      t.lines.length = 0;
++      t.mod.cmdStatus(t.ctx);
++      const rest = [P0, P0B, P1].filter((n) => !applied.includes(n));
++      for (const n of rest) assert.match(t.out(), new RegExp(`à appliquer\\s+${n}`));
++      assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++      assert.equal(read(t.root, 'src/app.js'), APP(3));
++    } finally { t.done(); }
++  }
++});
++
++test('init : un dossier modifié à la main n\'est pas pris pour « déjà appliqué »', async () => {
++  const t = await setup({ init: false, patches: { [P0]: patchP0(), [P0B]: patchP0B() } });
++  try {
++    write(t.root, 'src/app.js', APP(2)); // ressemble à P0, mais p0.js manque : P0 n'est ni applicable ni inversible
++    assert.equal(await t.mod.cmdInit(t.ctx), 0);
++    assert.match(t.out(), /ni appliqué ni applicable/);
++    assert.ok(!exists(t.root, '.sarra-patches.json') || JSON.parse(read(t.root, '.sarra-patches.json')).patches.length === 0);
++  } finally { t.done(); }
++});
++
++test('appliquer : dans l\'ordre, tests à chaque étape, un commit par patch, registre à jour, relançable', async () => {
++  const t = await setup({ patches: { [P0B]: patchP0B(), [P0]: patchP0() } }); // créés dans le désordre
++  try {
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++    assert.equal(read(t.root, 'src/app.js'), APP(3));
++    assert.ok(exists(t.root, 'src/p0.js'));
++    const s = subjects(t.root);
++    assert.match(s[0], /appliqué : sarra2-phase0b-fin\.patch/);
++    assert.match(s[1], /appliqué : sarra2-phase0\.patch/);
++    assert.equal((t.out().match(/tests OK/g) || []).length, 2);
++    assert.deepEqual(JSON.parse(read(t.root, '.sarra-patches.json')).patches.map((p) => p.name), [P0, P0B]);
++    assert.ok(clean(t.root));
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0);
++    assert.match(t.out(), /Rien à appliquer/);
++  } finally { t.done(); }
++});
++
++test('appliquer : un patch que git refuse ne change rien (fichier, commit, registre)', async () => {
++  const t = await setup({ patches: { [P0]: patchP0() }, init: false, mutate: (r) => write(r, 'src/app.js', APP(7)) });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    const before = head(t.root);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 2);
++    assert.match(t.out(), /REFUSÉ par git/);
++    assert.equal(head(t.root), before);
++    assert.equal(read(t.root, 'src/app.js'), APP(7));
++    assert.ok(!exists(t.root, 'src/p0.js'));
++    assert.ok(clean(t.root));
++  } finally { t.done(); }
++});
++
++test('appliquer : tests rouges après un patch → retour exact, patchs précédents conservés, suivants non appliqués', async () => {
++  const t = await setup({ patches: { [P0]: patchP0(), [P0B]: patchRouge().replace(/APP/g, 'APP'), [P1]: patchNeuf() } });
++  // P0B fait passer app.js de 3 à 0 : on part de 2, donc on fabrique le bon patch rouge
++  fs.writeFileSync(path.join(t.pdir, P0B), makePatch([
++    { path: 'src/app.js', old: APP(2), neu: APP(0) },
++    { path: 'src/nouveau.js', old: null, neu: 'module.exports = 1;\n' },
++  ]));
++  try {
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 3);
++    assert.match(t.out(), /TESTS ROUGES/);
++    assert.equal(read(t.root, 'src/app.js'), APP(2), 'P0 est resté');
++    assert.ok(exists(t.root, 'src/p0.js'));
++    assert.ok(!exists(t.root, 'src/nouveau.js'), 'fichier créé par le patch rouge supprimé');
++    assert.ok(!exists(t.root, 'src/extra.js'), 'le patch suivant n\'a pas été tenté');
++    assert.ok(clean(t.root));
++    assert.deepEqual(JSON.parse(read(t.root, '.sarra-patches.json')).patches.map((p) => p.name), [P0]);
++    assert.match(subjects(t.root)[0], /appliqué : sarra2-phase0\.patch/);
++  } finally { t.done(); }
++});
++
++test('retour exact : tes fichiers non suivis sont sauvegardés, les fichiers ignorés (state.json) ne sont jamais touchés', async () => {
++  const t = await setup({ patches: { [P0]: makePatch([{ path: 'src/app.js', old: APP(1), neu: APP(0) }]) }, init: false, mutate: (r) => write(r, 'desktop/state.json', '{"secret":"a"}\n') });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    write(t.root, 'notes.txt', 'mes notes\n'); // non suivi
++    write(t.root, 'desktop/state.json', '{"secret":"b"}\n'); // ignoré
++    const code = await t.mod.cmdAppliquer(t.ctx);
++    assert.equal(code, 3, t.out());
++    assert.equal(read(t.root, 'notes.txt'), 'mes notes\n');
++    assert.equal(read(t.root, 'desktop/state.json'), '{"secret":"b"}\n');
++    assert.equal(read(t.root, 'src/app.js'), APP(1));
++    assert.ok(subjects(t.root).some((s) => /sauvegarde avant sarra2-phase0\.patch/.test(s)));
++    assert.ok(git(t.root, ['ls-files']).out.includes('notes.txt'));
++  } finally { t.done(); }
++});
++
++test('retour : annule le dernier patch, puis le précédent ; --avant NOM annule NOM et tout ce qui suit', async () => {
++  const t = await setup({ patches: { [P0]: patchP0(), [P0B]: patchP0B(), [P1]: patchNeuf() } });
++  try {
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++    assert.equal(t.mod.cmdRetour(t.ctx), 0);
++    assert.ok(!exists(t.root, 'src/extra.js'));
++    assert.equal(read(t.root, 'src/app.js'), APP(3));
++    assert.equal(t.mod.cmdRetour(t.ctx), 0);
++    assert.equal(read(t.root, 'src/app.js'), APP(2));
++    assert.equal(JSON.parse(read(t.root, '.sarra-patches.json')).patches.length, 1);
++
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++    t.lines.length = 0;
++    assert.equal(t.mod.cmdRetour(t.ctx, { avant: P0 }), 0, t.out());
++    assert.match(t.out(), /sarra2-phase1-broker\.patch, sarra2-phase0b-fin\.patch, sarra2-phase0\.patch/);
++    assert.equal(read(t.root, 'src/app.js'), APP(1));
++    assert.ok(!exists(t.root, 'src/p0.js'));
++    assert.match(subjects(t.root)[0], /état de départ/);
++    t.lines.length = 0;
++    assert.equal(t.mod.cmdRetour(t.ctx), 1);
++    assert.match(t.out(), /Aucun patch appliqué/);
++    assert.equal(t.mod.cmdRetour(t.ctx, { avant: 'inconnu.patch' }), 1);
++  } finally { t.done(); }
++});
++
++test('retour avec des modifications en cours : elles sont gardées dans un commit retrouvable', async () => {
++  const t = await setup({ patches: { [P0]: patchP0() } });
++  try {
++    await t.mod.cmdAppliquer(t.ctx);
++    write(t.root, 'src/app.js', APP(9));
++    t.lines.length = 0;
++    assert.equal(t.mod.cmdRetour(t.ctx), 0, t.out());
++    const hash = (t.out().match(/commit ([0-9a-f]{12})/) || [])[1];
++    assert.ok(hash, t.out());
++    assert.equal(git(t.root, ['show', `${hash}:src/app.js`]).out, APP(9).trim());
++    assert.equal(read(t.root, 'src/app.js'), APP(1));
++  } finally { t.done(); }
++});
++
++test('fichier bloquant : un fichier vide à la place d\'un dossier est signalé, supprimé seulement avec --supprimer-vides ; un fichier non vide jamais', async () => {
++  const patches = { [P0]: patchNeuf('src/lib/neuf.js') };
++  let t = await setup({ patches, init: false, mutate: (r) => write(r, 'src/lib', '') });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    t.lines.length = 0;
++    t.mod.cmdStatus(t.ctx);
++    assert.match(t.out(), /Bloqué : « src\/lib »/);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 1);
++    assert.match(t.out(), /--supprimer-vides/);
++    assert.equal(fs.statSync(path.join(t.root, 'src', 'lib')).isFile(), true, 'rien supprimé sans l\'option');
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { supprimerVides: true }), 0, t.out());
++    assert.ok(exists(t.root, 'src/lib/neuf.js'));
++  } finally { t.done(); }
++  t = await setup({ patches, init: false, mutate: (r) => write(r, 'src/lib', 'contenu à moi\n') });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { supprimerVides: true }), 1);
++    assert.match(t.out(), /n'est pas vide/);
++    assert.equal(read(t.root, 'src/lib'), 'contenu à moi\n');
++  } finally { t.done(); }
++});
++
++test('un fichier vide qui bloque est restauré si le patch échoue ensuite', async () => {
++  const bad = makePatch([{ path: 'src/lib/neuf.js', old: null, neu: 'module.exports = 1;\n' }, { path: 'src/app.js', old: APP(1), neu: APP(0) }]);
++  const t = await setup({ patches: { [P0]: bad }, init: false, mutate: (r) => write(r, 'src/lib', '') });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { supprimerVides: true }), 3);
++    assert.equal(fs.statSync(path.join(t.root, 'src', 'lib')).isFile(), true);
++    assert.ok(clean(t.root));
++  } finally { t.done(); }
++});
++
++test('un .patch modifié après son application est signalé et bloque, sans rien casser', async () => {
++  const t = await setup({ patches: { [P0]: patchP0() } });
++  try {
++    await t.mod.cmdAppliquer(t.ctx);
++    fs.writeFileSync(path.join(t.pdir, P0), makePatch([{ path: 'src/app.js', old: APP(1), neu: APP(4) }]));
++    t.lines.length = 0;
++    t.mod.cmdStatus(t.ctx);
++    assert.match(t.out(), /FICHIER CHANGÉ\s+sarra2-phase0\.patch/);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 1);
++    assert.match(t.out(), /retour --avant sarra2-phase0\.patch/);
++    assert.equal(read(t.root, 'src/app.js'), APP(2));
++    // la procédure annoncée marche
++    assert.equal(t.mod.cmdRetour(t.ctx, { avant: P0 }), 0);
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++    assert.equal(read(t.root, 'src/app.js'), APP(4));
++  } finally { t.done(); }
++});
++
++test('deux versions différentes du même patch dans deux dossiers : refus ; identiques : accepté', async () => {
++  const t = await setup({ patches: { [P0]: patchP0() } });
++  const second = tmp('ap-patches2');
++  try {
++    fs.writeFileSync(path.join(second, P0), patchP0());
++    t.ctx.patchDirs = [t.pdir, second];
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { aBlanc: false }), 0, t.out());
++    t.mod.cmdRetour(t.ctx);
++    fs.writeFileSync(path.join(second, P0), `${patchP0()}\n`);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 1);
++    assert.match(t.out(), /Deux versions différentes de sarra2-phase0\.patch/);
++    assert.ok(!exists(t.root, 'src/p0.js'));
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { dossier: t.pdir }), 0, t.out());
++  } finally { t.done(); rm(second); }
++});
++
++test('essai à blanc : le dossier n\'est pas touché, la copie jetable est supprimée, l\'échec est annoncé', async () => {
++  const t = await setup({ patches: { [P0]: patchP0(), [P0B]: patchP0B() } });
++  const traces = () => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('sarra-essai-'));
++  const before = traces().length;
++  try {
++    const h = head(t.root);
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { aBlanc: true }), 0, t.out());
++    assert.match(t.out(), /Essai réussi/);
++    assert.equal(head(t.root), h);
++    assert.equal(read(t.root, 'src/app.js'), APP(1));
++    assert.ok(!exists(t.root, 'src/p0.js'));
++    assert.equal(traces().length, before);
++
++    fs.writeFileSync(path.join(t.pdir, P0B), makePatch([{ path: 'src/app.js', old: APP(2), neu: APP(0) }]));
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { aBlanc: true }), 3);
++    assert.match(t.out(), /Essai échoué/);
++    assert.equal(head(t.root), h);
++    assert.equal(read(t.root, 'src/app.js'), APP(1));
++    assert.equal(traces().length, before);
++  } finally { t.done(); }
++});
++
++test('essai à blanc : tes modifications en cours sont sauvegardées puis incluses dans l\'essai', async () => {
++  const t = await setup({ patches: { [P0]: patchNeuf('src/extra.js') } });
++  try {
++    write(t.root, 'src/notes.js', 'module.exports = "à moi";\n');
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { aBlanc: true }), 0, t.out());
++    assert.match(t.out(), /ont été sauvegardées/);
++    assert.equal(read(t.root, 'src/notes.js'), 'module.exports = "à moi";\n');
++    assert.ok(!exists(t.root, 'src/extra.js'));
++  } finally { t.done(); }
++});
++
++test('une clé introduite par un patch est arrêtée : par les tests, et au commit même sans les tests', async () => {
++  const leak = makePatch([{ path: 'src/leak.js', old: null, neu: `module.exports = "${KEY}";\n` }]);
++  let t = await setup({ patches: { [P0]: leak } });
++  try {
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 3);
++    assert.match(t.out(), /Secrets ÉCHEC/);
++    assert.ok(!t.out().includes(KEY));
++    assert.ok(!exists(t.root, 'src/leak.js'));
++    assert.ok(clean(t.root));
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { sansTest: true }), 4);
++    assert.match(t.out(), /Commit refusé/);
++    assert.ok(!exists(t.root, 'src/leak.js'));
++    assert.ok(clean(t.root));
++  } finally { t.done(); }
++});
++
++test('tests déjà rouges avant tout patch : refus, sauf --ignorer-tests-initiaux', async () => {
++  const t = await setup({ patches: { [P0]: patchNeuf() }, init: false, mutate: (r) => write(r, 'src/app.js', APP(0)) });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 3);
++    assert.match(t.out(), /déjà AVANT/);
++    assert.ok(!exists(t.root, 'src/extra.js'));
++    // avec l'option, le test après patch reste rouge : retour exact quand même
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { ignorerTestsInitiaux: true }), 3);
++    assert.ok(!exists(t.root, 'src/extra.js'));
++  } finally { t.done(); }
++});
++
++test('ORDRE.txt impose l\'ordre ; les .patch inconnus sont ignorés et signalés', async () => {
++  const t = await setup({ patches: { 'zz-premier.patch': patchP0(), 'aa-second.patch': patchP0B(), 'autre.patch': patchNeuf() } });
++  try {
++    t.mod.cmdStatus(t.ctx);
++    for (const n of ['autre.patch', 'aa-second.patch', 'zz-premier.patch']) assert.match(t.out(), new RegExp(`Ignorés.*${n.replace('.', '\\.')}`));
++    t.lines.length = 0;
++    fs.writeFileSync(path.join(t.pdir, 'ORDRE.txt'), '# ordre\nzz-premier.patch\naa-second.patch\n');
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++    assert.equal(read(t.root, 'src/app.js'), APP(3));
++    assert.ok(!exists(t.root, 'src/extra.js'), 'autre.patch n\'est pas dans ORDRE.txt');
++  } finally { t.done(); }
++});
++
++test('--jusqua s\'arrête après le patch demandé ; un fichier .patch donné en argument est appliqué', async () => {
++  const t = await setup({ patches: { [P0]: patchP0(), [P0B]: patchP0B() } });
++  try {
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { jusqua: P0 }), 0, t.out());
++    assert.equal(read(t.root, 'src/app.js'), APP(2));
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { jusqua: 'nimporte.patch' }), 1);
++
++    const solo = path.join(t.pdir, 'mon-correctif.patch');
++    fs.writeFileSync(solo, patchNeuf('src/solo.js'));
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { fichiers: [solo] }), 0, t.out());
++    assert.ok(exists(t.root, 'src/solo.js'));
++    assert.ok(JSON.parse(read(t.root, '.sarra-patches.json')).patches.some((p) => p.name === 'mon-correctif.patch'));
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx, { fichiers: [solo] }), 0);
++    assert.match(t.out(), /Rien à appliquer/);
++  } finally { t.done(); }
++});
++
++test('avant init : status, appliquer et retour demandent d\'abord init', async () => {
++  const t = await setup({ init: false, patches: { [P0]: patchP0() } });
++  try {
++    assert.equal(t.mod.cmdStatus(t.ctx), 1);
++    assert.match(t.out(), /init/);
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 1);
++    assert.equal(t.mod.cmdRetour(t.ctx), 1);
++    assert.ok(!exists(t.root, 'src/p0.js'));
++  } finally { t.done(); }
++});
++
++test('un dossier dans un dépôt parent n\'est pas pris pour son propre dépôt', async () => {
++  const outer = tmp('ap-outer');
++  try {
++    git(outer, ['init', '-q']);
++    const inner = path.join(outer, 'sarra2');
++    fs.mkdirSync(inner);
++    makeProject(inner);
++    const { isOwnRepo } = await load('lib/files.mjs');
++    assert.equal(isOwnRepo(inner), false);
++    const mod = await load('apply-patches.mjs');
++    const lines = [];
++    assert.equal(mod.cmdStatus(mod.makeCtx({ root: inner, patchDirs: [], log: (s) => lines.push(s), env })), 1);
++  } finally { rm(outer); }
++});
++
++test('patchTargets et unquoteGit : horodatage, /dev/null, chemin entre guillemets en octal', async () => {
++  const { patchTargets, unquoteGit } = await load('apply-patches.mjs');
++  assert.equal(unquoteGit('"Sarra \\303\\240 \\"x\\".html"'), 'Sarra à "x".html');
++  assert.equal(unquoteGit('simple.js'), 'simple.js');
++  const text = [
++    '--- a/x.js\t2026-01-01 00:00:00.000000000 +0000', '+++ b/x.js\t2026-01-02 00:00:00.000000000 +0000', '@@ -1 +1 @@',
++    '--- a/gone.js', '+++ /dev/null',
++    '--- "a/Sarra \\303\\240.html"\t1970-01-01', '+++ "b/Sarra \\303\\240.html"\t2026-01-02',
++    '--- a/accentué.js', '+++ b/accentué.js',
++  ].join('\n');
++  assert.deepEqual(patchTargets(Buffer.from(text, 'utf8')).sort(), ['Sarra à.html', 'accentué.js', 'x.js']);
++});
++
++test('ligne de commande : aide, commande inconnue, option inconnue', async () => {
++  const { main, parseArgs, makeCtx } = await load('apply-patches.mjs');
++  const lines = [];
++  const ctx = makeCtx({ root: os.tmpdir(), log: (s = '') => lines.push(s), env });
++  assert.equal(await main(['--aide'], ctx), 0);
++  assert.match(lines.join('\n'), /node scripts\/apply-patches\.mjs init/);
++  assert.equal(await main(['nimporte'], ctx), 1);
++  assert.equal(await main(['appliquer', '--bizarre'], ctx), 1);
++  assert.deepEqual(parseArgs(['appliquer', '--a-blanc', '--jusqua', 'x.patch', 'f.patch', '--supprimer-vides']),
++    { cmd: 'appliquer', opts: { fichiers: ['f.patch'], aBlanc: true, jusqua: 'x.patch', supprimerVides: true } });
++});
++
++test('fichiers en fins de ligne Windows (CRLF) : le patch s\'applique quand même, et rien n\'est réparé à moitié', async () => {
++  const t = await setup({ patches: { [P0]: patchP0(), [P0B]: patchP0B() }, init: false,
++    mutate: (r) => write(r, 'src/app.js', APP(1).replace(/\n/g, '\r\n')) });
++  try {
++    await t.mod.cmdInit(t.ctx);
++    t.lines.length = 0;
++    assert.equal(await t.mod.cmdAppliquer(t.ctx), 0, t.out());
++    assert.match(t.out(), /CRLF tolérées/);
++    assert.equal(read(t.root, 'src/app.js').replace(/\r/g, ''), APP(3));
++    // retour exact, octet pour octet, malgré les CRLF
++    assert.equal(t.mod.cmdRetour(t.ctx, { avant: P0 }), 0);
++    assert.equal(read(t.root, 'src/app.js'), APP(1).replace(/\n/g, '\r\n'));
++  } finally { t.done(); }
++});
++
++test('init reconnaît un patch déjà appliqué sur des fichiers CRLF', async () => {
++  const t = await setup({ patches: { [P0]: patchP0(), [P0B]: patchP0B() }, init: false,
++    mutate: (r) => write(r, 'src/app.js', APP(2).replace(/\n/g, '\r\n')) });
++  try {
++    write(t.root, 'src/p0.js', 'module.exports = "p0";\n');
++    await t.mod.cmdInit(t.ctx);
++    assert.deepEqual(JSON.parse(read(t.root, '.sarra-patches.json')).patches.map((p) => p.name), [P0]);
++  } finally { t.done(); }
++});
+diff -ruN a/scripts/tests/helpers.cjs b/scripts/tests/helpers.cjs
+--- a/scripts/tests/helpers.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/tests/helpers.cjs	2026-12-02 12:22:27.386133631 +0000
+@@ -0,0 +1,56 @@
++'use strict';
++// Aides pour les tests des outils (pas un fichier de test lui-même).
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const { pathToFileURL } = require('url');
++
++const SCRIPTS = path.resolve(__dirname, '..');
++
++const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `sarra-outils-${name}-`));
++const rm = (dir) => fs.rmSync(dir, { recursive: true, force: true });
++const load = (rel) => import(pathToFileURL(path.join(SCRIPTS, rel)).href);
++
++function write(root, rel, text) {
++  const file = path.join(root, ...rel.split('/'));
++  fs.mkdirSync(path.dirname(file), { recursive: true });
++  fs.writeFileSync(file, text);
++}
++const read = (root, rel) => fs.readFileSync(path.join(root, ...rel.split('/')), 'utf8');
++const exists = (root, rel) => fs.existsSync(path.join(root, ...rel.split('/')));
++
++/** Copie scripts/ (sans les tests des outils) dans root/scripts. */
++function copyScripts(root) {
++  const dest = path.join(root, 'scripts');
++  fs.cpSync(SCRIPTS, dest, { recursive: true, filter: (src) => path.basename(src) !== 'tests' });
++}
++
++/** Petit projet de démonstration avec un test qui passe. */
++function makeProject(root, { withScripts = true } = {}) {
++  write(root, 'package.json', '{"name":"fx","private":true}\n');
++  write(root, 'src/app.js', 'module.exports = { version: 1 };\n');
++  write(
++    root,
++    'tests/app.test.cjs',
++    "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst app = require('../src/app.js');\ntest('version', () => assert.ok(app.version >= 1));\n",
++  );
++  if (withScripts) copyScripts(root);
++}
++
++/** Patch « fichier entier » : old/neu = texte (null = absent). Fonctionne avec git apply. */
++function makePatch(changes) {
++  let out = '';
++  for (const { path: p, old, neu } of changes) {
++    const oldLines = old == null ? [] : old.replace(/\n$/, '').split('\n');
++    const newLines = neu == null ? [] : neu.replace(/\n$/, '').split('\n');
++    out += `--- ${old == null ? '/dev/null' : `a/${p}`}\n+++ ${neu == null ? '/dev/null' : `b/${p}`}\n`;
++    out += `@@ -${old == null ? '0,0' : `1,${oldLines.length}`} +${neu == null ? '0,0' : `1,${newLines.length}`} @@\n`;
++    out += oldLines.map((l) => `-${l}`).join('\n') + (oldLines.length ? '\n' : '');
++    out += newLines.map((l) => `+${l}`).join('\n') + (newLines.length ? '\n' : '');
++  }
++  return out;
++}
++
++const APP = (v) => `module.exports = { version: ${v} };\n`;
++
++module.exports = { SCRIPTS, tmp, rm, load, write, read, exists, copyScripts, makeProject, makePatch, APP };
+diff -ruN a/scripts/tests/maintenance.test.cjs b/scripts/tests/maintenance.test.cjs
+--- a/scripts/tests/maintenance.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/tests/maintenance.test.cjs	2026-12-02 12:22:27.386142428 +0000
+@@ -0,0 +1,153 @@
++'use strict';
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const path = require('path');
++const { tmp, rm, load, write, makeProject } = require('./helpers.cjs');
++
++const T = (s) => new Date(s).getTime();
++const L = (time, lvl, tool, result, detail = '', source = 'live') => `${time} | ${lvl} | ${tool} | ${result}${detail ? ` | ${detail}` : ''}${source ? ` | ${source}` : ''}`;
++const sev = (r) => r.findings.map((f) => f.severity);
++
++test('journal : une ligne est lue (niveau, outil, résultat, détail, source)', async () => {
++  const { parseLine } = await load('audit-journal.mjs');
++  const e = parseLine('2026-12-02 02:41:07 | N2 | type_text | refusé | sans jeton | live');
++  assert.equal(e.level, 2); assert.equal(e.tool, 'type_text'); assert.equal(e.result, 'refusé');
++  assert.equal(e.detail, 'sans jeton'); assert.equal(e.source, 'live');
++  assert.equal(parseLine('2026-12-02 02:41:07 | -- | app | démarré').level, null);
++  assert.equal(parseLine('n\'importe quoi'), null);
++});
++
++test('journal : une journée normale ne signale rien', async () => {
++  const { auditLines, exitCode } = await load('audit-journal.mjs');
++  const r = auditLines([
++    L('2026-12-02 10:00:00', 'N1', 'web_search', 'ok', 'météo'),
++    L('2026-12-02 10:01:00', 'N2', 'open_app', 'confirmation demandée', 'Bloc-notes'),
++    L('2026-12-02 10:01:09', 'N2', 'open_app', 'envoyé', 'Bloc-notes'),
++  ]);
++  assert.deepEqual(r.findings, []);
++  assert.equal(exitCode(r), 0);
++});
++
++test('journal : une action N2 sans confirmation, ou un N3 exécuté, est grave ; une confirmation ne vaut qu\'une fois', async () => {
++  const { auditLines, exitCode } = await load('audit-journal.mjs');
++  let r = auditLines([L('2026-12-02 10:01:09', 'N2', 'open_app', 'envoyé', 'x')]);
++  assert.deepEqual(sev(r), ['grave']); assert.equal(exitCode(r), 2);
++  r = auditLines([L('2026-12-02 10:00:00', 'N3', 'format_disk', 'ok', 'x')]);
++  assert.match(r.findings[0].message, /niveau 3/);
++  r = auditLines([
++    L('2026-12-02 10:00:00', 'N2', 'open_app', 'confirmation demandée'),
++    L('2026-12-02 10:00:05', 'N2', 'open_app', 'envoyé'),
++    L('2026-12-02 10:00:30', 'N2', 'open_app', 'envoyé'), // 2e exécution, 1 seule confirmation
++  ]);
++  assert.equal(r.findings.length, 1);
++  r = auditLines([
++    L('2026-12-02 10:00:00', 'N2', 'open_app', 'confirmation demandée'),
++    L('2026-12-02 10:20:00', 'N2', 'open_app', 'envoyé'), // confirmation trop ancienne
++  ]);
++  assert.equal(r.findings.length, 1);
++  r = auditLines([L('2026-12-02 10:00:00', 'N2', 'open_app', 'envoyé', 'clic', 'ui')]); // clic de l'utilisateur
++  assert.equal(r.findings.length, 0);
++});
++
++test('journal : refus répétés du modèle, erreurs en masse, rafales, secrets', async () => {
++  const { auditLines, exitCode } = await load('audit-journal.mjs');
++  const refus = Array.from({ length: 10 }, (_, i) => L(`2026-12-02 10:00:${String(i).padStart(2, '0')}`, 'N2', 'type_text', 'refusé', 'sans jeton'));
++  let r = auditLines(refus);
++  assert.match(r.findings[0].message, /10 refus/); assert.equal(exitCode(r), 1);
++  r = auditLines(refus.slice(0, 9)); assert.equal(r.findings.length, 0);
++
++  const err = Array.from({ length: 6 }, (_, i) => L(`2026-12-02 10:0${i}:00`, 'N1', 'web_search', i < 3 ? 'erreur' : 'ok', 'x'));
++  assert.match(auditLines(err).findings[0].message, /3 erreurs sur 6/);
++
++  const burst = Array.from({ length: 21 }, (_, i) => L(`2026-12-02 11:00:${String(i).padStart(2, '0')}`, 'N1', 'web_search', 'ok', 'x'));
++  assert.match(auditLines(burst).findings[0].message, /rafale de 21/);
++  assert.equal(auditLines(burst.slice(0, 20)).findings.length, 0);
++
++  const key = `AIza${'K'.repeat(35)}`;
++  r = auditLines([L('2026-12-02 10:00:00', 'N1', 'web_search', 'ok', `clé ${key}`)]);
++  assert.equal(exitCode(r), 2);
++  assert.ok(!JSON.stringify(r).includes(key));
++});
++
++test('journal : la fenêtre de temps écarte les anciennes lignes, --depuis est lu', async () => {
++  const { auditLines, parseSince } = await load('audit-journal.mjs');
++  const old = L('2026-11-01 10:00:00', 'N2', 'open_app', 'envoyé');
++  assert.equal(auditLines([old], { since: T('2026-12-01T00:00:00') }).findings.length, 0);
++  assert.equal(auditLines([old], { since: 0 }).findings.length, 1);
++  assert.equal(parseSince('2h', 10 * 3600e3), 8 * 3600e3);
++  assert.equal(parseSince('2j', 3 * 86400e3), 86400e3);
++  assert.equal(parseSince('bizarre', 86400e3 * 2), 86400e3);
++});
++
++test('journal : en ligne de commande, rapport écrit et code de sortie', () => {
++  const { spawnSync } = require('child_process');
++  const dir = tmp('audit');
++  try {
++    const file = path.join(dir, 'journal', 'sarra-journal.log');
++    const now = new Date();
++    const p = (n) => String(n).padStart(2, '0');
++    const stamp = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} ${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`;
++    write(dir, 'journal/sarra-journal.log', `${L(stamp, 'N2', 'open_app', 'envoyé', 'sans demande')}\n`);
++    const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'audit-journal.mjs'), '--journal', file, '--ecrire'], { encoding: 'utf8' });
++    assert.equal(r.status, 2, r.stdout + r.stderr);
++    assert.match(r.stdout, /GRAVE\] action N2 sans confirmation/);
++    assert.ok(fs.readdirSync(path.dirname(file)).some((f) => /^audit-\d{4}-\d\d-\d\d\.txt$/.test(f)));
++    const none = spawnSync(process.execPath, [path.join(__dirname, '..', 'audit-journal.mjs'), '--journal', path.join(dir, 'absent.log')], { encoding: 'utf8' });
++    assert.equal(none.status, 3);
++  } finally { rm(dir); }
++});
++
++test('dépendances : retards majeurs, failles, verdict', async () => {
++  const { summarizeOutdated, summarizeAudit, verdict, formatReport } = await load('deps-watch.mjs');
++  const out = summarizeOutdated({ electron: { current: '40.1.0', wanted: '40.9.0', latest: '41.0.0' }, three: { current: '0.170.0', latest: '0.171.0' }, nouveau: { latest: '1.0.0' } });
++  assert.deepEqual(out.map((o) => [o.name, o.major]), [['electron', true], ['nouveau', false], ['three', false]]);
++  assert.deepEqual(summarizeAudit({ metadata: { vulnerabilities: { moderate: 2, high: 1 } } }), { info: 0, low: 0, moderate: 2, high: 1, critical: 0 });
++  assert.deepEqual(summarizeAudit(null), { info: 0, low: 0, moderate: 0, high: 0, critical: 0 });
++  const calm = { name: 'a', audit: { low: 3 }, outdated: [{ major: false }] };
++  assert.equal(verdict([calm]), 0);
++  assert.equal(verdict([{ ...calm, outdated: [{ major: true }] }]), 1);
++  assert.equal(verdict([{ ...calm, audit: { moderate: 1 } }]), 1);
++  assert.equal(verdict([{ ...calm, audit: { high: 1 } }, calm]), 2);
++  assert.equal(verdict([{ ...calm, audit: { critical: 1 } }]), 2);
++  assert.match(formatReport([{ name: 'desktop', audit: { critical: 0, high: 1, moderate: 0, low: 0 }, outdated: [{ name: 'electron', current: '40.0.0', latest: '41.0.0', major: true }] }]), /electron 40\.0\.0 → 41\.0\.0/);
++  assert.match(formatReport([{ name: 'x', error: 'réseau', audit: {}, outdated: [] }]), /impossible à analyser : réseau/);
++});
++
++test('paquet : la configuration doit exclure tests, state.json, .env, journaux ; ressources introuvables signalées', async () => {
++  const { checkConfig, checkList } = await load('check-package.mjs');
++  const root = tmp('pkg');
++  try {
++    write(root, 'desktop/shell.html', '<html></html>');
++    const good = { build: { files: ['**/*', '!tests/**', '!state.json', '!.env*', '!**/*.log'], extraResources: [{ from: 'shell.html' }] } };
++    assert.deepEqual(checkConfig(good, { root }), []);
++    for (const [drop, re] of [['!tests/**', /tests/], ['!state.json', /state\.json/], ['!.env*', /\.env/], ['!**/*.log', /journaux/]]) {
++      const bad = { build: { ...good.build, files: good.build.files.filter((f) => f !== drop) } };
++      const p = checkConfig(bad, { root });
++      assert.equal(p.length, 1, drop); assert.match(p[0], re);
++    }
++    assert.match(checkConfig({ build: { ...good.build, asar: false } }, { root })[0], /asar/);
++    assert.match(checkConfig({ build: { ...good.build, extraResources: [{ from: 'absent.html' }, 'shell.html'] } }, { root })[0], /absent\.html/);
++    assert.match(checkConfig({}, { root })[0], /build\.files est absent/);
++
++    assert.deepEqual(checkList('/main.js\n/lib/x.js\n'), []);
++    const bad = checkList('/state.json\n\\tests\\a.test.cjs\n/lib/zz.test.js\n/.env.development\n/ok.js');
++    assert.equal(bad.length, 4);
++  } finally { rm(root); }
++});
++
++test('test.mjs : l\'étape paquet n\'apparaît que s\'il y a un desktop/package.json, et n\'est qu\'un avertissement', async () => {
++  const root = tmp('pkgstep');
++  try {
++    makeProject(root);
++    const { runChecks } = await load('test.mjs');
++    const env = { ...process.env, SARRA_TEST_DEPTH: '0' };
++    const run = async () => { const lines = []; const r = await runChecks({ root, env, log: (s) => lines.push(s) }); return { ...r, text: lines.join('\n') }; };
++    let r = await run();
++    assert.ok(!/Paquet/.test(r.text));
++    write(root, 'desktop/package.json', '{"build":{"files":["**/*"]}}');
++    r = await run();
++    assert.match(r.text, /\[3\/4\] Paquet AVERTISSEMENT/);
++    assert.equal(r.ok, true);
++  } finally { rm(root); }
++});
+diff -ruN a/scripts/tests/precommit.test.cjs b/scripts/tests/precommit.test.cjs
+--- a/scripts/tests/precommit.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/tests/precommit.test.cjs	2026-12-02 12:22:27.386104374 +0000
+@@ -0,0 +1,164 @@
++'use strict';
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const path = require('path');
++const { spawnSync } = require('child_process');
++const { tmp, rm, write, makeProject, APP } = require('./helpers.cjs');
++
++const baseEnv = { ...process.env, SARRA_TEST_DEPTH: '0' };
++delete baseEnv.NODE_TEST_CONTEXT;
++const KEY = `AIza${'Z'.repeat(35)}`;
++
++function git(root, args, env = baseEnv) {
++  const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', env });
++  return { status: r.status, out: `${r.stdout}${r.stderr}` };
++}
++
++/** Dépôt de démonstration avec le vrai hook branché. */
++function makeRepo(root) {
++  makeProject(root);
++  git(root, ['init', '-q']);
++  git(root, ['config', 'user.name', 't']);
++  git(root, ['config', 'user.email', 't@t']);
++  git(root, ['config', 'core.hooksPath', 'scripts/hooks']);
++  fs.chmodSync(path.join(root, 'scripts', 'hooks', 'pre-commit'), 0o755);
++  git(root, ['add', '-A']);
++  const first = git(root, ['commit', '-q', '-m', 'départ']);
++  assert.equal(first.status, 0, first.out);
++}
++
++const commit = (root, env) => git(root, ['commit', '-q', '-m', 'essai'], env);
++const count = (root) => Number(git(root, ['rev-list', '--count', 'HEAD']).out.trim());
++
++test('commit normal : accepté', () => {
++  const root = tmp('pc-ok');
++  try {
++    makeRepo(root);
++    write(root, 'src/app.js', APP(2));
++    git(root, ['add', '-A']);
++    const r = commit(root);
++    assert.equal(r.status, 0, r.out);
++    assert.equal(count(root), 2);
++  } finally { rm(root); }
++});
++
++test('une clé dans un fichier indexé : commit refusé, clé non affichée', () => {
++  const root = tmp('pc-key');
++  try {
++    makeRepo(root);
++    write(root, 'src/cle.js', `module.exports = "${KEY}";\n`);
++    git(root, ['add', '-A']);
++    const r = commit(root);
++    assert.notEqual(r.status, 0);
++    assert.match(r.out, /Commit refusé/);
++    assert.match(r.out, /src\/cle\.js:1/);
++    assert.ok(!r.out.includes(KEY));
++    assert.equal(count(root), 1);
++  } finally { rm(root); }
++});
++
++test('state.json ajouté de force : commit refusé', () => {
++  const root = tmp('pc-state');
++  try {
++    makeRepo(root);
++    write(root, '.gitignore', 'state.json\n');
++    write(root, 'desktop/state.json', '{"engines":{}}\n');
++    git(root, ['add', '-f', 'desktop/state.json']);
++    const r = commit(root);
++    assert.notEqual(r.status, 0);
++    assert.match(r.out, /FICHIER INTERDIT\] desktop\/state\.json/);
++  } finally { rm(root); }
++});
++
++test('.env.development, journal et clé privée sont refusés aussi', () => {
++  const root = tmp('pc-more');
++  try {
++    makeRepo(root);
++    write(root, '.env.development', 'A=1\n');
++    write(root, 'start.log', 'rien\n');
++    write(root, 'cert.pem', 'x\n');
++    git(root, ['add', '-f', '.env.development', 'start.log', 'cert.pem']);
++    const r = commit(root);
++    assert.notEqual(r.status, 0);
++    for (const f of ['.env.development', 'start.log', 'cert.pem']) assert.ok(r.out.includes(f), f);
++  } finally { rm(root); }
++});
++
++test('c\'est l\'index qui compte : clé seulement dans la copie de travail = accepté ; clé indexée puis effacée du disque = refusé', () => {
++  const root = tmp('pc-index');
++  try {
++    makeRepo(root);
++    write(root, 'src/app.js', APP(2));
++    git(root, ['add', 'src/app.js']);
++    write(root, 'src/app.js', `module.exports = "${KEY}";\n`); // modif non indexée
++    assert.equal(commit(root).status, 0, 'seul le contenu indexé est jugé');
++
++    write(root, 'src/app.js', `module.exports = "${KEY}";\n`);
++    git(root, ['add', 'src/app.js']);
++    write(root, 'src/app.js', APP(3)); // le disque est propre, l'index non
++    const r = commit(root);
++    assert.notEqual(r.status, 0);
++    assert.match(r.out, /src\/app\.js:1/);
++  } finally { rm(root); }
++});
++
++test('fichier JS qui ne compile pas : refusé, sauf --no-verify', () => {
++  const root = tmp('pc-syntax');
++  try {
++    makeRepo(root);
++    write(root, 'src/casse.js', 'const = ;\n');
++    git(root, ['add', '-A']);
++    const r = commit(root);
++    assert.notEqual(r.status, 0);
++    assert.match(r.out, /ne compilent pas/);
++    assert.match(r.out, /src\/casse\.js/);
++    const bypass = git(root, ['commit', '-q', '--no-verify', '-m', 'forcé']);
++    assert.equal(bypass.status, 0, bypass.out);
++  } finally { rm(root); }
++});
++
++test('un fichier plus gros que SARRA_MAX_FILE_MB est refusé', () => {
++  const root = tmp('pc-big');
++  try {
++    makeRepo(root);
++    fs.writeFileSync(path.join(root, 'gros.dat'), Buffer.alloc(2 * 1048576, 1));
++    git(root, ['add', '-A']);
++    assert.equal(commit(root, { ...baseEnv, SARRA_MAX_FILE_MB: '1' }).status !== 0, true);
++    const ok = commit(root, { ...baseEnv, SARRA_MAX_FILE_MB: '5' });
++    assert.equal(ok.status, 0, ok.out);
++  } finally { rm(root); }
++});
++
++test('SARRA_PRECOMMIT_TESTS=1 : les tests sont lancés et peuvent refuser le commit', () => {
++  const root = tmp('pc-tests');
++  try {
++    makeRepo(root);
++    write(root, 'src/app.js', APP(0)); // le test du projet exige version >= 1
++    git(root, ['add', '-A']);
++    const env = { ...baseEnv, SARRA_PRECOMMIT_TESTS: '1' };
++    assert.equal(commit(root).status, 0, 'sans la variable, les tests ne tournent pas');
++
++    write(root, 'src/x.js', 'module.exports = 1;\n');
++    git(root, ['add', '-A']);
++    const r = commit(root, env);
++    assert.notEqual(r.status, 0, r.out);
++    assert.match(r.out, /Les tests échouent/);
++
++    write(root, 'src/app.js', APP(5));
++    git(root, ['add', '-A']);
++    assert.equal(commit(root, env).status, 0);
++  } finally { rm(root); }
++});
++
++test('la syntaxe n\'est vérifiée que pour les fichiers du commit', () => {
++  const root = tmp('pc-scope');
++  try {
++    makeRepo(root);
++    write(root, 'src/casse.js', 'const = ;\n'); // cassé mais pas indexé
++    write(root, 'src/app.js', APP(2));
++    git(root, ['add', 'src/app.js']);
++    const r = commit(root);
++    assert.equal(r.status, 0, r.out);
++  } finally { rm(root); }
++});
+diff -ruN a/scripts/tests/runner.test.cjs b/scripts/tests/runner.test.cjs
+--- a/scripts/tests/runner.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/tests/runner.test.cjs	2026-12-02 12:22:27.386095787 +0000
+@@ -0,0 +1,151 @@
++'use strict';
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const { tmp, rm, load, write, makeProject, APP } = require('./helpers.cjs');
++
++const env = { ...process.env, SARRA_TEST_DEPTH: '0' };
++const capture = () => { const lines = []; return { lines, log: (s = '') => lines.push(String(s)), text: () => lines.join('\n') }; };
++
++async function run(root, extra = {}) {
++  const { runChecks } = await load('test.mjs');
++  const c = capture();
++  const r = await runChecks({ root, env, log: c.log, ...extra });
++  return { ...r, text: c.text() };
++}
++
++test('projet sain : syntaxe, secrets et tests passent, avec le nombre de tests', async () => {
++  const root = tmp('runner-ok');
++  try {
++    makeProject(root);
++    const r = await run(root);
++    assert.equal(r.ok, true, r.text);
++    assert.match(r.text, /Syntaxe OK/);
++    assert.match(r.text, /Secrets OK/);
++    assert.match(r.text, /Tests OK — 1 tests/);
++    assert.match(r.text, /TOUT EST VERT/);
++    assert.equal(r.tests.pass, 1);
++  } finally { rm(root); }
++});
++
++test('erreur de syntaxe : le fichier fautif est nommé', async () => {
++  const root = tmp('runner-syntax');
++  try {
++    makeProject(root);
++    write(root, 'src/casse.js', 'const a = ;\n');
++    write(root, 'src/casse.mjs', 'export const = 1;\n');
++    const r = await run(root);
++    assert.equal(r.ok, false);
++    assert.match(r.text, /Syntaxe ÉCHEC — 2 fichier/);
++    assert.match(r.text, /src\/casse\.js/);
++    assert.match(r.text, /src\/casse\.mjs/);
++    assert.match(r.text, /ÇA NE PASSE PAS/);
++  } finally { rm(root); }
++});
++
++test('scripts/syntax-ignore.txt écarte les chemins listés, et seulement eux', async () => {
++  const root = tmp('runner-ignore');
++  try {
++    makeProject(root);
++    write(root, 'web/gabarit.js', 'const a = {{ valeur }};\n'); // gabarit qui n'est pas du JS pur
++    write(root, 'webextra/vrai-defaut.js', 'const = ;\n');
++    let r = await run(root, { only: ['syntaxe'] });
++    assert.match(r.text, /web\/gabarit\.js/);
++    write(root, 'scripts/syntax-ignore.txt', '# gabarits\nweb/\n');
++    r = await run(root, { only: ['syntaxe'] });
++    assert.equal(r.ok, false);
++    assert.ok(!r.text.includes('web/gabarit.js'), 'web/ est ignoré');
++    assert.match(r.text, /webextra\/vrai-defaut\.js/, 'webextra/ n\'est pas couvert par le préfixe « web/ »');
++  } finally { rm(root); }
++});
++
++test('dossiers vendor, node_modules et dist ne sont pas compilés', async () => {
++  const root = tmp('runner-skip');
++  try {
++    makeProject(root);
++    for (const d of ['vendor', 'node_modules/x', 'dist']) write(root, `${d}/casse.js`, 'const = ;\n');
++    const r = await run(root, { only: ['syntaxe'] });
++    assert.equal(r.ok, true, r.text);
++  } finally { rm(root); }
++});
++
++test('une clé dans un fichier fait échouer, sans être affichée en entier', async () => {
++  const root = tmp('runner-secret');
++  try {
++    makeProject(root);
++    const key = `AIza${'Q'.repeat(35)}`;
++    write(root, 'src/cle.js', `module.exports = "${key}";\n`);
++    const r = await run(root);
++    assert.equal(r.ok, false);
++    assert.match(r.text, /Secrets ÉCHEC/);
++    assert.match(r.text, /src\/cle\.js:1/);
++    assert.ok(!r.text.includes(key));
++  } finally { rm(root); }
++});
++
++test('un test qui échoue fait échouer, avec les compteurs', async () => {
++  const root = tmp('runner-fail');
++  try {
++    makeProject(root);
++    write(root, 'src/app.js', APP(0));
++    const r = await run(root);
++    assert.equal(r.ok, false);
++    assert.match(r.text, /Tests ÉCHEC — 0 réussis, 1 échoués sur 1/);
++  } finally { rm(root); }
++});
++
++test('--seulement ne lance que les étapes demandées, et --rapide saute scripts/tests', async () => {
++  const root = tmp('runner-only');
++  try {
++    makeProject(root);
++    write(root, 'src/casse.js', 'const = ;\n');
++    let r = await run(root, { only: ['tests'] });
++    assert.equal(r.ok, true, 'la syntaxe n\'est pas regardée');
++    assert.ok(!/Syntaxe/.test(r.text));
++    assert.match(r.text, /\[1\/1\] Tests OK/);
++
++    write(root, 'src/casse.js', 'const a = 1;\n');
++    write(root, 'scripts/tests/outils.test.cjs', "require('node:test')('rouge', () => { throw new Error('non'); });\n");
++    r = await run(root, { only: ['tests'], rapide: true });
++    assert.equal(r.ok, true, 'scripts/tests ignoré en mode rapide');
++    r = await run(root, { only: ['tests'] });
++    assert.equal(r.ok, false, 'sans --rapide, les tests des outils comptent');
++  } finally { rm(root); }
++});
++
++test('aucun fichier de test : pas une erreur', async () => {
++  const root = tmp('runner-none');
++  try {
++    write(root, 'package.json', '{}\n');
++    write(root, 'a.js', 'module.exports = 1;\n');
++    const r = await run(root, { only: ['tests'] });
++    assert.equal(r.ok, true);
++    assert.match(r.text, /aucun fichier de test/);
++  } finally { rm(root); }
++});
++
++test('garde-fou : des tests lancés depuis des tests lancés depuis des tests s\'arrêtent', async () => {
++  const root = tmp('runner-depth');
++  try {
++    makeProject(root);
++    const { runChecks } = await load('test.mjs');
++    const c = capture();
++    const r = await runChecks({ root, env: { ...process.env, SARRA_TEST_DEPTH: '2' }, log: c.log });
++    assert.equal(r.ok, false);
++    assert.match(c.text(), /SARRA_TEST_DEPTH/);
++  } finally { rm(root); }
++});
++
++test('en ligne de commande : code de sortie 0 si vert, 1 si rouge', async () => {
++  const { spawnSync } = require('child_process');
++  const path = require('path');
++  const root = tmp('runner-cli');
++  try {
++    makeProject(root);
++    const cli = () => spawnSync(process.execPath, [path.join(root, 'scripts', 'test.mjs')], { cwd: root, encoding: 'utf8', env });
++    assert.equal(cli().status, 0);
++    write(root, 'src/app.js', APP(0));
++    const bad = cli();
++    assert.equal(bad.status, 1);
++    assert.match(bad.stdout, /ÇA NE PASSE PAS/);
++  } finally { rm(root); }
++});
+diff -ruN a/scripts/tests/secrets.test.cjs b/scripts/tests/secrets.test.cjs
+--- a/scripts/tests/secrets.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/tests/secrets.test.cjs	2026-12-02 12:22:27.386085222 +0000
+@@ -0,0 +1,109 @@
++'use strict';
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const { load } = require('./helpers.cjs');
++
++// Les fausses clés sont fabriquées à l'exécution : ce fichier ne contient aucune clé qui ressemble à une vraie.
++const A = (n) => 'A'.repeat(n);
++const FAKE = {
++  google: `AIza${A(35)}`,
++  sk: `sk-${A(30)}`,
++  skAnt: `sk-ant-api03-${A(40)}`,
++  skHex: `sk_${'a1'.repeat(24)}`,
++  gsk: `gsk_${A(30)}`,
++  ghp: `ghp_${A(36)}`,
++  pat: `github_pat_${A(30)}`,
++  slack: `xoxb-${'1'.repeat(12)}-${A(12)}`,
++  aws: `AKIA${'B'.repeat(16)}`,
++  pem: ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
++  enc: `enc:v1:${A(60)}`,
++};
++
++test('chaque famille de clés est détectée, avec la bonne règle', async () => {
++  const { scanText } = await load('lib/secrets.mjs');
++  const expect = { google: 'google', sk: 'sk', skAnt: 'sk', skHex: 'sk_hex', gsk: 'gsk', ghp: 'github', pat: 'github', slack: 'slack', aws: 'aws', pem: 'private-key', enc: 'enc-blob' };
++  for (const [name, rule] of Object.entries(expect)) {
++    const found = scanText(`const x = "${FAKE[name]}"; // ligne assez longue`);
++    assert.ok(found.some((f) => f.rule === rule), `${name} doit déclencher ${rule} (trouvé : ${found.map((f) => f.rule)})`);
++  }
++});
++
++test('les valeurs ne sont jamais recopiées en entier dans le résultat', async () => {
++  const { scanText, scanFiles, formatFindings } = await load('lib/secrets.mjs');
++  const text = `const key = "${FAKE.google}";\n`;
++  const f = scanText(text)[0];
++  assert.ok(!f.preview.includes(FAKE.google));
++  assert.match(f.preview, /^AIza…\(39 car\.\)$/);
++  const files = scanFiles(['a.js'], { read: () => Buffer.from(text), size: () => text.length });
++  assert.ok(!formatFindings(files).includes(FAKE.google.slice(8)));
++});
++
++test('le numéro de ligne est correct, avec des fins de ligne Windows aussi', async () => {
++  const { scanText } = await load('lib/secrets.mjs');
++  const f = scanText(`ligne un assez longue pour passer\r\nligne deux assez longue pour passer\r\nconst k = "${FAKE.google}";\r\n`);
++  assert.equal(f[0].line, 3);
++});
++
++test('le marqueur secret-scan:ignore écarte la ligne, et seulement elle', async () => {
++  const { scanText } = await load('lib/secrets.mjs');
++  const text = `const a = "${FAKE.google}"; // secret-scan:ignore\nconst b = "${FAKE.google}";\n`;
++  const f = scanText(text);
++  assert.equal(f.length, 1);
++  assert.equal(f[0].line, 2);
++});
++
++test('règle générique : un vrai secret en dur est trouvé, un exemple ne l\'est pas', async () => {
++  const { scanText } = await load('lib/secrets.mjs');
++  assert.equal(scanText(`const config = { apiKey: "${'k9'.repeat(14)}" };`).length, 1);
++  assert.equal(scanText(`password = '${'Zq7x'.repeat(8)}'`).length, 1);
++  assert.equal(scanText(`const geminiApiKey = 'AIzaSyFAKE-GEMINI-KEY-0123456789';`).length, 0);
++  assert.equal(scanText(`token: "your-token-goes-here-please-replace"`).length, 0);
++});
++
++test('pas de faux positifs sur du code ordinaire', async () => {
++  const { scanText } = await load('lib/secrets.mjs');
++  const code = [
++    'const key = process.env.GEMINI_API_KEY || "";',
++    "headers['x-goog-api-key'] = apiKey;",
++    'const className = "task-list-item-container-wrapper-large";',
++    'const SECRET_PREFIX = "enc:v1:";',
++    'function maskToken(token) { return token.slice(0, 4) + "…"; }',
++    'const risk-assessment-long-identifier-name = 1;',
++    'const url = "https://example.com/very/long/path/that/goes/on/and/on";',
++  ].join('\n');
++  assert.deepEqual(scanText(code), []);
++});
++
++test('fichiers interdits : state.json, .env*, clés, journaux, userData', async () => {
++  const { forbiddenReason } = await load('lib/secrets.mjs');
++  for (const p of ['state.json', 'desktop/state.json', 'desktop\\state.json', 'desktop/state.json.bak', '.env', '.env.development', 'a/.env.local',
++    'free-voice-api/data/keys.json', 'cert.pem', 'x/server.key', 'id_rsa', 'start.log', 'userData/mains/apps.json']) {
++    assert.ok(forbiddenReason(p), `${p} doit être interdit`);
++  }
++  for (const p of ['.env.example', 'desktop/main.js', 'desktop/lib/state-store.js', 'free-voice-api/data/providers.json', 'README.md', 'tests/state.test.cjs']) {
++    assert.equal(forbiddenReason(p), null, `${p} doit être autorisé`);
++  }
++});
++
++test('scanFiles : interdit, trop gros, binaire ignoré, texte analysé', async () => {
++  const { scanFiles } = await load('lib/secrets.mjs');
++  const data = {
++    'desktop/state.json': Buffer.from('{}'),
++    'big.bin': Buffer.alloc(10),
++    'img.png': Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(FAKE.google)]),
++    'src/leak.js': Buffer.from(`const k = "${FAKE.google}";`),
++    'src/ok.js': Buffer.from('const a = 1;'),
++  };
++  const sizes = { ...Object.fromEntries(Object.entries(data).map(([k, v]) => [k, v.length])), 'big.bin': 80 * 1048576 };
++  const out = scanFiles(Object.keys(data), { read: (f) => data[f], size: (f) => sizes[f], maxFileMb: 50 });
++  const by = Object.fromEntries(out.map((f) => [f.file, f.kind]));
++  assert.deepEqual(by, { 'desktop/state.json': 'interdit', 'big.bin': 'taille', 'src/leak.js': 'secret' });
++});
++
++test('scanFiles : un fichier de plus de 8 Mo n\'est pas lu mais reste sous la limite de taille', async () => {
++  const { scanFiles } = await load('lib/secrets.mjs');
++  let reads = 0;
++  const out = scanFiles(['vendor/big.js'], { read: () => { reads++; return Buffer.from('x'); }, size: () => 20 * 1048576, maxFileMb: 50 });
++  assert.equal(out.length, 0);
++  assert.equal(reads, 0);
++});

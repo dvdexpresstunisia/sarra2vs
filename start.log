@@ -1,0 +1,168 @@
+npm warn deprecated inflight@1.0.6: This module is not supported, and leaks memory. Do not use it. Check out lru-cache if you want a good and tested way to coalesce async requests by a key value, which is much more comprehensive and powerful.
+npm warn deprecated rimraf@2.6.3: Rimraf versions prior to v4 are no longer supported
+npm warn deprecated glob@7.2.3: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
+npm warn deprecated boolean@3.2.0: Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.
+
+added 283 packages, and audited 284 packages in 14s
+
+47 packages are looking for funding
+  run `npm fund` for details
+
+7 vulnerabilities (6 moderate, 1 high)
+
+To address all issues (including breaking changes), run:
+  npm audit fix --force
+
+Run `npm audit` for details.
+npm warn install-scripts 2 packages have install scripts not yet covered by allowScripts:
+npm warn install-scripts   electron@40.10.6 (postinstall: node install.js)
+npm warn install-scripts   electron-winstaller@5.4.0 (install: node ./script/select-7z-arch.js)
+npm warn install-scripts
+npm warn install-scripts Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:64076
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:64060
+[unified-api] 🔐 Clé API unifiée synchronisée automatiquement depuis http://127.0.0.1:3000 (7 IA actives)
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:60913
+[vrm] sarra7.vrm chargé dans l'avatar
+[ai:generate:screen-vision] Requête refusée par Gemini (400). Vérifie le nom du modèle et la taille de l'historique. — API key not valid. Please pass a valid API key.
+Error: Requête refusée par Gemini (400). Vérifie le nom du modèle et la taille de l'historique. — API key not valid. Please pass a valid API key.
+    at Object.generateVisionReply (D:\aren\sarra2\desktop\lib\gemini.js:382:11)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async D:\aren\sarra2\desktop\main.js:976:31
+    at async Session.<anonymous> (node:electron/js2c/browser_init:2:115322)
+[ai:generate:screen-vision] Requête refusée par Gemini (400). Vérifie le nom du modèle et la taille de l'historique. — API key not valid. Please pass a valid API key.
+Error: Requête refusée par Gemini (400). Vérifie le nom du modèle et la taille de l'historique. — API key not valid. Please pass a valid API key.
+    at Object.generateVisionReply (D:\aren\sarra2\desktop\lib\gemini.js:382:11)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async D:\aren\sarra2\desktop\main.js:976:31
+    at async Session.<anonymous> (node:electron/js2c/browser_init:2:115322)
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:50431
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:61500
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:54376
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:60773
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:51544
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:51463
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:53338
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:52661
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:61094
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:54366
+[vrm] sarra7.vrm chargé dans l'avatar
+[ai:generate:screen-vision] Service Gemini indisponible (503). Réessaie plus tard. — This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.
+Error: Service Gemini indisponible (503). Réessaie plus tard. — This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.
+    at Object.generateVisionReply (D:\claude-avatar\sarra2\desktop\lib\gemini.js:382:11)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async D:\claude-avatar\sarra2\desktop\main.js:1019:31
+    at async Session.<anonymous> (node:electron/js2c/browser_init:2:115322)
+[ai:generate:screen-vision] fetch failed
+TypeError: fetch failed
+[ai:generate:screen-vision] Service Gemini indisponible (503). Réessaie plus tard. — This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.
+Error: Service Gemini indisponible (503). Réessaie plus tard. — This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.
+    at Object.generateVisionReply (D:\claude-avatar\sarra2\desktop\lib\gemini.js:382:11)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async D:\claude-avatar\sarra2\desktop\main.js:1019:31
+    at async Session.<anonymous> (node:electron/js2c/browser_init:2:115322)
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:51983
+[unified-api] 🔐 Clé API unifiée synchronisée automatiquement depuis http://127.0.0.1:3000 (7 IA actives)
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:59874
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:50063
+[vrm] sarra7.vrm chargé dans l'avatar
+
+> sarra-desktop@1.0.0 start
+> electron . --no-sandbox
+
+
+[server] http://127.0.0.1:59771
+[vrm] sarra7.vrm chargé dans l'avatar

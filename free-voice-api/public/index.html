@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Free-IA-vocales-Apis — Routeur d'API vocales gratuites</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>🎙️ Free-IA-vocales-Apis</h1>
+    <p class="subtitle">Les free tiers d'IA vocale derrière <b>un seul endpoint <code>/v1</code></b> — clés API chiffrées, routage intelligent, failover automatique et suivi des quotas. Inspiré de FreeLLMAPI.</p>
+    <div class="meta" id="stat-cards"></div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="catalogue">📊 Catalogue</button>
+    <button class="tab" data-tab="keys">🔑 Clés API</button>
+    <button class="tab" data-tab="appkey">🔐 Clé unifiée</button>
+    <button class="tab" data-tab="usage">📈 Utilisation</button>
+    <button class="tab" data-tab="router">⚡ Routeur /v1</button>
+  </nav>
+
+  <!-- ============ CATALOGUE ============ -->
+  <section class="panel active" id="panel-catalogue">
+    <div class="toolbar">
+      <input type="search" id="search" placeholder="🔍 Rechercher un service, un modèle (ex. Sonic, Gemini, Aura)…">
+      <select id="sort">
+        <option value="score">Trier : score</option>
+        <option value="minutes">Trier : minutes gratuites</option>
+        <option value="name">Trier : nom</option>
+      </select>
+    </div>
+    <div class="chips" id="filters">
+      <button class="chip active" data-filter="offer" data-value="all">Tous</button>
+      <button class="chip" data-filter="offer" data-value="monthly">🔄 Mensuel</button>
+      <button class="chip" data-filter="offer" data-value="one-time">🎁 Crédit unique</button>
+      <button class="chip" data-filter="offer" data-value="free">🆓 Open source</button>
+      <span class="chip-sep"></span>
+      <button class="chip" data-filter="card" data-value="no">💳 Sans carte</button>
+      <button class="chip" data-filter="commercial" data-value="yes">✅ Usage commercial</button>
+      <button class="chip" data-filter="routable" data-value="1">⚡ Routable /v1</button>
+    </div>
+    <div class="cards" id="provider-cards"></div>
+  </section>
+
+  <!-- ============ CLÉS API ============ -->
+  <section class="panel" id="panel-keys">
+    <p class="section-note">Vos clés sont <b>chiffrées en AES-256-GCM</b> et stockées uniquement sur cette machine (<code>data/keys.json</code>). Elles ne sont jamais exposées par l'API — seul un aperçu masqué est renvoyé.</p>
+    <div class="cards" id="key-cards"></div>
+  </section>
+
+  <!-- ============ CLÉ UNIFIÉE ============ -->
+  <section class="panel" id="panel-appkey">
+    <p class="section-note">Une <b>clé API unifiée</b> (<code>fva_live_…</code>) authentifie votre application sur l'endpoint <code>/v1</code>. Elle donne accès aux IA vocales configurées qui lui sont <b>attachées</b> — listées par <code>GET /v1/providers</code>.</p>
+    <div class="router-grid">
+      <div class="card form-card">
+        <h2>➕ Créer une clé unifiée</h2>
+        <label>Nom de l'application
+          <input type="text" id="ak-name" placeholder="ex. Mon assistant vocal">
+        </label>
+        <label style="margin-bottom:6px">IA vocales attachées à cette clé</label>
+        <div class="chips" id="ak-providers"></div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btn-create-appkey">🔑 Générer la clé</button>
+        </div>
+        <div id="ak-created" style="display:none">
+          <p class="section-note" style="margin-top:14px"><b>⚠️ Votre clé unifiée</b> — elle est chiffrée au stockage et révélable depuis la liste ci-dessous.</p>
+          <pre class="code" id="ak-created-key"></pre>
+          <button class="btn btn-green" id="btn-copy-appkey">📋 Copier la clé</button>
+          <pre class="code" id="ak-created-curl" style="margin-top:12px"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <h2>📖 Utilisation dans votre appli</h2>
+        <pre class="code"># 1. Lister les IA vocales configurées et attachées
+curl http://localhost:3000/v1/providers \
+  -H "Authorization: Bearer fva_live_VOTRE_CLE"
+
+# 2. Synthétiser (routage + failover inclus)
+curl -X POST http://localhost:3000/v1/audio/speech \
+  -H "Authorization: Bearer fva_live_VOTRE_CLE" \
+  -H "Content-Type: application/json" \
+  -d '{"input": "Bonjour !"}' --output sortie.mp3</pre>
+        <ul class="api-list">
+          <li><code>GET /v1/providers</code> — IA vocales configurées &amp; attachées à la clé</li>
+          <li><code>GET /v1/models</code> — modèles des IA attachées (format OpenAI)</li>
+          <li><code>POST /v1/audio/speech</code> — synthèse routée sur les IA attachées</li>
+        </ul>
+      </div>
+    </div>
+    <h2 style="margin:22px 0 10px">🗂️ Clés unifiées &amp; IA attachées</h2>
+    <div class="cards" id="appkey-list"></div>
+  </section>
+
+  <!-- ============ UTILISATION ============ -->
+  <section class="panel" id="panel-usage">
+    <div class="toolbar">
+      <p class="section-note" style="margin:0">Quota gratuit du mois <b id="usage-month"></b> — consommé via <code>/v1/audio/speech</code>.</p>
+      <button class="btn btn-ghost" id="btn-reset-usage">↺ Réinitialiser l'usage du mois</button>
+    </div>
+    <div class="table-card">
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Fournisseur</th>
+              <th>Quota gratuit</th>
+              <th>Consommé</th>
+              <th>Restant</th>
+              <th>Requêtes</th>
+              <th>Progression</th>
+            </tr>
+          </thead>
+          <tbody id="usage-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ ROUTEUR ============ -->
+  <section class="panel" id="panel-router">
+    <div class="router-grid">
+      <div class="card form-card">
+        <h2>⚡ Synthétiser de la voix</h2>
+        <p class="section-note">Le routeur choisit le meilleur fournisseur gratuit (clé configurée + quota restant), et bascule automatiquement sur le suivant en cas d'échec.</p>
+        <label>Texte à synthétiser
+          <textarea id="rt-text" rows="4">Bonjour ! Ceci est un test de synthèse vocale avec Free-IA-vocales-Apis.</textarea>
+        </label>
+        <div class="form-row">
+          <label>Fournisseur
+            <select id="rt-provider"><option value="">Auto (recommandé)</option></select>
+          </label>
+          <label>Modèle
+            <select id="rt-model"><option value="">Auto (par défaut)</option></select>
+          </label>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btn-synth">▶ Synthétiser</button>
+          <button class="btn btn-ghost" id="btn-simulate">🧭 Simuler le routage</button>
+        </div>
+        <div id="rt-result"></div>
+        <audio id="rt-audio" controls style="display:none;width:100%;margin-top:12px"></audio>
+      </div>
+
+      <div class="card">
+        <h2>📦 Endpoint unifié</h2>
+        <p class="section-note">Compatible avec les clients OpenAI : pointez votre librairie sur ce serveur.</p>
+<pre class="code">curl -X POST http://localhost:3000/v1/audio/speech \
+  -H "Authorization: Bearer fva_live_VOTRE_CLE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Bonjour le monde !",
+    "voice": "fr-FR-DeniseNeural"
+  }' \
+  --output sortie.mp3</pre>
+        <p class="section-note">Réponse : flux audio + en-têtes <code>X-Provider-Used</code>, <code>X-Model-Used</code>, <code>X-Quota-Remaining</code>, <code>X-Failover-Count</code>.</p>
+        <h2 style="margin-top:22px">📚 Autres routes</h2>
+        <ul class="api-list">
+          <li><code>GET /v1/providers</code> — IA vocales attachées à votre clé unifiée</li>
+          <li><code>GET /v1/models</code> — modèles disponibles (compat. OpenAI)</li>
+          <li><code>GET /api/providers</code> — catalogue complet (+ filtres)</li>
+          <li><code>POST /api/simulate</code> — simulation de routage (dry-run)</li>
+          <li><code>GET /api/usage</code> — consommation du mois</li>
+          <li><code>GET /api/keys</code> — état des clés fournisseurs (masquées)</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <p>Free-IA-vocales-Apis — données vérifiées le <b>29 novembre 2026</b>. Les offres gratuites évoluent : consultez toujours la page tarifaire du fournisseur. Usage personnel/expérimental.</p>
+  </footer>
+</div>
+
+<!-- Modale détail fournisseur -->
+<div class="modal-backdrop" id="modal">
+  <div class="modal">
+    <button class="modal-close" id="modal-close">✕</button>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

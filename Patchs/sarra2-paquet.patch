@@ -1,0 +1,13 @@
+diff -ruN a/desktop/package.json b/desktop/package.json
+--- a/desktop/package.json	2026-12-02 12:21:36.396060701 +0000
++++ b/desktop/package.json	2026-12-02 12:21:36.399014780 +0000
+@@ -23,6 +23,9 @@
+     "files": [
+       "**/*",
+       "!**/*.test.js",
++      "!tests/**",
++      "!.env*",
++      "!**/*.log",
+       "!README.md",
+       "!launch.vbs",
+       "!state.json",

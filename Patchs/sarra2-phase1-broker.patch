@@ -1,0 +1,1789 @@
+diff -ruN a/desktop/lib/broker/broker.js b/desktop/lib/broker/broker.js
+--- a/desktop/lib/broker/broker.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/broker/broker.js	2026-12-02 02:58:10.771150871 +0000
+@@ -0,0 +1,319 @@
++'use strict';
++
++/**
++ * broker.js — point de passage unique des actions de Sarra (cahier V2.2, §3, §4 et §6).
++ *
++ * Niveaux (fixés dans la définition de l'outil, jamais choisis par le modèle) :
++ *   1  exécuté tout de suite, notification visible, journal ;
++ *   2  exige un jeton à usage unique, créé par le processus principal après un clic ;
++ *   3  refusé, même si le modèle le demande.
++ *
++ * Deux entrées :
++ *   request(call, {source})  chemin des appels venant du modèle ou de l'interface. Elle ignore tout
++ *                            jeton fourni, ouvre la confirmation (niveau 2) puis appelle invoke().
++ *   invoke(call)             exécuteur strict : un appel de niveau 2 sans jeton valide est refusé et journalisé.
++ *
++ * Aucune dépendance à Electron : la confirmation, la notification et le journal sont injectés.
++ */
++
++const { validate } = require('./schema');
++const { createTokenStore } = require('./tokens');
++
++const MAX_SEQUENCE_ACTIONS = 3;
++const SEQUENCE_IDLE_MS = 60000;
++
++function createBroker({
++  tools = [],
++  journal,
++  requestApproval,
++  tokenStore = createTokenStore(),
++  now = Date.now,
++  maxSequenceActions = MAX_SEQUENCE_ACTIONS,
++  sequenceIdleMs = SEQUENCE_IDLE_MS,
++  onNotify = () => {},
++  onTaskDone = () => {},
++  logger = console
++} = {}) {
++  if (!journal || typeof journal.record !== 'function') throw new TypeError('createBroker: journal requis');
++  if (typeof requestApproval !== 'function') throw new TypeError('createBroker: requestApproval requis');
++
++  const registry = new Map();
++  for (const def of tools) {
++    if (!def || !def.name || ![1, 2, 3].includes(def.level)) throw new TypeError(`outil invalide : ${def && def.name}`);
++    if (def.level < 3 && typeof def.run !== 'function') throw new TypeError(`outil sans run : ${def.name}`);
++    if (registry.has(def.name)) throw new TypeError(`outil en double : ${def.name}`);
++    registry.set(def.name, def);
++  }
++
++  let epoch = 0;
++  let nextId = 1;
++  let sequence = { count: 0, last: 0 };
++  let approvalController = null;
++  const running = new Map();
++  const stopHooks = [];
++
++  /* ------------------------------ utilitaires ------------------------------ */
++
++  function refuse(def, name, reason, source, status = 'refused') {
++    journal.record({
++      tool: def ? def.name : name || '?',
++      level: def ? def.level : '-',
++      result: 'refusé',
++      detail: reason,
++      source
++    });
++    return { ok: false, status, tool: def ? def.name : undefined, error: reason };
++  }
++
++  function sequenceFull() {
++    if (sequence.count && now() - sequence.last > sequenceIdleMs) sequence = { count: 0, last: 0 };
++    return sequence.count >= maxSequenceActions;
++  }
++
++  function checkCall(call, source) {
++    const name = call && call.tool;
++    const def = typeof name === 'string' ? registry.get(name) : undefined;
++    if (!def) return { error: refuse(null, name, 'outil inconnu', source) };
++    if (def.level === 3) return { error: refuse(def, name, 'niveau 3 : action interdite', source) };
++    const checked = validate(def.parameters, call.args);
++    if (!checked.ok) return { error: refuse(def, name, `arguments invalides : ${checked.error}`, source) };
++    const blocked = def.precheck ? def.precheck(checked.value, { source }) : null;
++    if (blocked) return { error: refuse(def, name, blocked, source) };
++    return { def, args: checked.value };
++  }
++
++  /* ------------------------------ exécution -------------------------------- */
++
++  async function execute(def, args, source, startEpoch) {
++    const controller = new AbortController();
++    const id = `t${nextId++}`;
++    running.set(id, { id, tool: def.name, level: def.level, controller });
++    const described = def.describe ? def.describe(args) : { summary: '' };
++    const summary = described.summary || '';
++    const ctx = { signal: controller.signal, source, taskId: id };
++
++    if (def.level === 1) {
++      try { onNotify({ tool: def.name, level: 1, summary, source }); } catch (_) { /* notification facultative */ }
++    }
++
++    const stopped = () => controller.signal.aborted || epoch !== startEpoch;
++
++    if (def.background) {
++      journal.record({ tool: def.name, level: def.level, result: 'démarré', detail: `${id} ${summary}`, source });
++      Promise.resolve()
++        .then(() => def.run(args, ctx))
++        .then((result) => {
++          running.delete(id);
++          if (stopped()) {
++            journal.record({ tool: def.name, level: def.level, result: 'arrêté', detail: id, source });
++            return;
++          }
++          const failed = result && result.ok === false;
++          journal.record({ tool: def.name, level: def.level, result: failed ? 'erreur' : 'terminé', detail: `${id} ${failed ? result.error : summary}`, source });
++          onTaskDone({ taskId: id, tool: def.name, ok: !failed, result, error: failed ? result.error : undefined });
++        })
++        .catch((err) => {
++          running.delete(id);
++          if (stopped()) return;
++          const message = err && err.message ? err.message : String(err);
++          journal.record({ tool: def.name, level: def.level, result: 'erreur', detail: `${id} ${message}`, source });
++          onTaskDone({ taskId: id, tool: def.name, ok: false, error: message });
++        });
++      return { ok: true, status: 'started', tool: def.name, taskId: id };
++    }
++
++    let result;
++    try {
++      result = await def.run(args, ctx);
++    } catch (err) {
++      running.delete(id);
++      const message = err && err.message ? err.message : String(err);
++      if (stopped()) {
++        journal.record({ tool: def.name, level: def.level, result: 'arrêté', detail: message, source });
++        return { ok: false, status: 'stopped', tool: def.name, error: 'Arrêt demandé.' };
++      }
++      journal.record({ tool: def.name, level: def.level, result: 'erreur', detail: message, source });
++      return { ok: false, status: 'error', tool: def.name, error: message };
++    }
++    running.delete(id);
++
++    if (stopped()) {
++      journal.record({ tool: def.name, level: def.level, result: 'arrêté', detail: summary, source });
++      return { ok: false, status: 'stopped', tool: def.name, error: 'Arrêt demandé.' };
++    }
++    if (result && result.ok === false) {
++      journal.record({ tool: def.name, level: def.level, result: 'erreur', detail: result.error || summary, source });
++      return { ok: false, status: 'error', tool: def.name, error: result.error || 'Échec.' };
++    }
++    const verified = def.verifies === true;
++    journal.record({ tool: def.name, level: def.level, result: verified ? 'ok' : 'envoyé', detail: summary, source });
++    return { ok: true, status: 'done', tool: def.name, result, verified };
++  }
++
++  /* ------------------------------- API -------------------------------------- */
++
++  /** Exécuteur strict. Un niveau 2 exige un jeton valide pour cette action exacte. */
++  async function invoke(call = {}) {
++    const source = String(call.source || '');
++    const startEpoch = epoch;
++    const checked = checkCall(call, source);
++    if (checked.error) return checked.error;
++    const { def, args } = checked;
++
++    if (def.level === 2) {
++      if (sequenceFull()) {
++        return refuse(def, def.name, `séquence limitée à ${maxSequenceActions} actions de niveau 2`, source);
++      }
++      const verdict = tokenStore.consume(call.token, def.name, args);
++      if (!verdict.ok) {
++        const reason = verdict.reason === 'absent' ? 'sans jeton' : `jeton refusé (${verdict.reason})`;
++        return refuse(def, def.name, reason, source, 'approval_required');
++      }
++      sequence = { count: sequence.count + 1, last: now() };
++    }
++    return execute(def, args, source, startEpoch);
++  }
++
++  /**
++   * Chemin des appels du modèle et de l'interface. Tout jeton présent dans `call` est ignoré :
++   * seule la confirmation du processus principal peut en créer un.
++   */
++  async function request(call = {}, { source = '' } = {}) {
++    const startEpoch = epoch;
++    const clean = { tool: call && call.tool, args: call && call.args, source };
++    const checked = checkCall(clean, source);
++    if (checked.error) return checked.error;
++    const { def, args } = checked;
++    if (def.level !== 2) return invoke({ ...clean, args });
++
++    if (sequenceFull()) {
++      return refuse(def, def.name, `séquence limitée à ${maxSequenceActions} actions de niveau 2`, source);
++    }
++    if (approvalController) {
++      return refuse(def, def.name, 'une confirmation est déjà en attente', source, 'busy');
++    }
++
++    const described = def.describe ? def.describe(args) : { summary: '', preview: '' };
++    journal.record({ tool: def.name, level: 2, result: 'confirmation demandée', detail: described.summary, source });
++
++    const controller = new AbortController();
++    approvalController = controller;
++    let accepted = false;
++    try {
++      accepted = (await requestApproval({
++        tool: def.name,
++        level: 2,
++        title: def.approvalTitle || 'Autoriser cette action ?',
++        confirmLabel: def.confirmLabel || 'Autoriser',
++        note: def.approvalNote || '',
++        preview: described.preview || described.summary || '',
++        source,
++        signal: controller.signal
++      })) === true;
++    } catch (_) {
++      accepted = false;
++    } finally {
++      approvalController = null;
++    }
++
++    if (epoch !== startEpoch) {
++      journal.record({ tool: def.name, level: 2, result: 'arrêté', detail: 'arrêt pendant la confirmation', source });
++      return { ok: false, status: 'stopped', tool: def.name, error: 'Arrêt demandé.' };
++    }
++    if (!accepted) {
++      journal.record({ tool: def.name, level: 2, result: 'refusé (utilisateur)', detail: described.summary, source });
++      return { ok: false, status: 'declined', tool: def.name, error: "Refusé par l'utilisateur." };
++    }
++
++    const { token } = tokenStore.mint(def.name, args);
++    return invoke({ tool: def.name, args, token, source });
++  }
++
++  /** Nouvelle séquence : à appeler quand l'utilisateur reprend la main (nouveau message, nouveau tour de parole). */
++  function newSequence() {
++    sequence = { count: 0, last: 0 };
++  }
++
++  /** Arrêt d'urgence : interrompt tâches et confirmation en cours, révoque les jetons, coupe les partages. */
++  function stopAll(reason = 'arrêt demandé') {
++    epoch += 1;
++    const tasks = running.size;
++    for (const entry of running.values()) entry.controller.abort();
++    running.clear();
++    if (approvalController) approvalController.abort();
++    const revoked = tokenStore.revokeAll();
++    sequence = { count: 0, last: 0 };
++    let hooksRun = 0;
++    for (const hook of stopHooks.slice()) {
++      try { hook(reason); hooksRun += 1; } catch (err) { logger.warn(`[broker] hook d'arrêt en échec : ${err && err.message}`); }
++    }
++    journal.record({
++      tool: 'ARRÊT',
++      level: '-',
++      result: reason,
++      detail: `${tasks} tâche(s), ${revoked} jeton(s) révoqué(s), ${hooksRun} coupure(s)`,
++      source: 'arrêt'
++    });
++    return { ok: true, tasks, revokedTokens: revoked, hooks: hooksRun };
++  }
++
++  /** Enregistre une coupure à exécuter à l'arrêt d'urgence (fin d'un partage d'écran, par exemple). */
++  function onStop(fn) {
++    stopHooks.push(fn);
++    return () => {
++      const i = stopHooks.indexOf(fn);
++      if (i >= 0) stopHooks.splice(i, 1);
++    };
++  }
++
++  /** Réponse renvoyée au modèle : jamais d'empreinte, de jeton ni de données brutes. */
++  function forModel(res) {
++    if (!res) return { ok: false, error: 'Aucune réponse.' };
++    const def = res.tool ? registry.get(res.tool) : undefined;
++    switch (res.status) {
++      case 'done': {
++        const extra = def && def.modelResult ? def.modelResult(res.result) : {};
++        return {
++          ...extra,
++          ok: true,
++          status: 'done',
++          ...(res.verified ? {} : { note: 'Action envoyée, résultat non vérifié.' })
++        };
++      }
++      case 'started':
++        return { ok: true, status: 'started', taskId: res.taskId, note: 'Tâche lancée en arrière-plan.' };
++      case 'declined':
++        return { ok: false, status: 'declined', error: "L'utilisateur a refusé. N'insiste pas." };
++      default:
++        return { ok: false, status: res.status || 'error', error: res.error || 'Échec.' };
++    }
++  }
++
++  function list() {
++    return [...registry.values()].map((d) => ({
++      name: d.name,
++      level: d.level,
++      description: d.description || '',
++      parameters: d.parameters,
++      exposeToModel: d.exposeToModel === true
++    }));
++  }
++
++  const isModelTool = (name) => {
++    const def = typeof name === 'string' ? registry.get(name) : undefined;
++    return Boolean(def) && def.exposeToModel === true && def.level < 3;
++  };
++
++  function status() {
++    return {
++      running: [...running.values()].map((r) => ({ id: r.id, tool: r.tool, level: r.level })),
++      sequenceCount: sequence.count,
++      pendingApproval: Boolean(approvalController),
++      tokens: tokenStore.size()
++    };
++  }
++
++  return { invoke, request, newSequence, stopAll, onStop, forModel, list, isModelTool, status };
++}
++
++module.exports = { createBroker, MAX_SEQUENCE_ACTIONS, SEQUENCE_IDLE_MS };
+diff -ruN a/desktop/lib/broker/index.js b/desktop/lib/broker/index.js
+--- a/desktop/lib/broker/index.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/broker/index.js	2026-12-02 02:58:10.771168333 +0000
+@@ -0,0 +1,30 @@
++'use strict';
++
++/**
++ * Assemblage du broker pour l'application : journal fichier + outils par défaut + broker.
++ * Tout ce qui touche Electron (confirmation, notification, coupures) est injecté par main.js.
++ */
++
++const { createBroker } = require('./broker');
++const { createJournal } = require('./journal');
++const { createDefaultTools } = require('./tools');
++
++function createBrokerRuntime({
++  journalFile = null,
++  requestApproval,
++  onNotify,
++  onTaskDone,
++  typeText,
++  screenVision,
++  gemini,
++  shell,
++  getState,
++  logger = console
++} = {}) {
++  const journal = createJournal({ file: journalFile, logger });
++  const tools = createDefaultTools({ typeText, screenVision, gemini, shell, getState });
++  const broker = createBroker({ tools, journal, requestApproval, onNotify, onTaskDone, logger });
++  return { broker, journal };
++}
++
++module.exports = { createBrokerRuntime };
+diff -ruN a/desktop/lib/broker/journal.js b/desktop/lib/broker/journal.js
+--- a/desktop/lib/broker/journal.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/broker/journal.js	2026-12-02 02:58:10.771176303 +0000
+@@ -0,0 +1,85 @@
++'use strict';
++
++/**
++ * journal.js — journal des actions, une ligne lisible par action.
++ *
++ *   2026-12-02 02:41:07 | N2 | type_text | refusé | sans jeton | live
++ *
++ * Jamais d'image, de secret ni de texte intégral : le détail est tronqué et
++ * expurgé (clés API, jetons, blocs base64, images en data:).
++ */
++
++const fs = require('fs');
++const path = require('path');
++
++const MAX_DETAIL = 120;
++const SECRET_PATTERNS = [
++  /AIza[0-9A-Za-z_-]{20,}/g,
++  /fva_live_[0-9A-Za-z_-]+/g,
++  /\bsk-[0-9A-Za-z_-]{16,}/g,
++  /\bgh[pousr]_[0-9A-Za-z]{20,}/g,
++  /Bearer\s+[0-9A-Za-z._~+/=-]{12,}/gi,
++  /data:[a-z]+\/[a-z0-9.+-]+;base64,[0-9A-Za-z+/=]*/gi,
++  /[0-9A-Za-z+/_=-]{60,}/g,
++  /\b[0-9a-f]{40,}\b/gi
++];
++
++function sanitize(value, max = MAX_DETAIL) {
++  let text = String(value == null ? '' : value).replace(/[\r\n\t]+/g, ' ').replace(/\|/g, '¦');
++  for (const pattern of SECRET_PATTERNS) text = text.replace(pattern, '[masqué]');
++  text = text.replace(/\s{2,}/g, ' ').trim();
++  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
++}
++
++const pad = (n) => String(n).padStart(2, '0');
++function formatTime(ms) {
++  const d = new Date(ms);
++  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
++}
++
++/**
++ * @param {{file?:string, maxBytes?:number, keep?:number, now?:()=>number, fsImpl?:object, logger?:object}} [options]
++ */
++function createJournal({ file = null, maxBytes = 1000000, keep = 300, now = Date.now, fsImpl = fs, logger = console } = {}) {
++  const lines = [];
++  let warned = false;
++
++  function persist(line) {
++    if (!file) return;
++    try {
++      fsImpl.mkdirSync(path.dirname(file), { recursive: true });
++      try {
++        if (fsImpl.statSync(file).size > maxBytes) fsImpl.renameSync(file, `${file}.1`);
++      } catch (_) { /* fichier absent : rien à faire tourner */ }
++      fsImpl.appendFileSync(file, `${line}\n`, 'utf8');
++    } catch (err) {
++      if (!warned) {
++        warned = true;
++        logger.warn(`[journal] écriture impossible : ${err && err.message ? err.message : err}`);
++      }
++    }
++  }
++
++  /**
++   * @param {{tool?:string, level?:number|string, result:string, detail?:string, source?:string}} entry
++   * @returns {string} la ligne écrite
++   */
++  function record({ tool = '-', level = '-', result, detail = '', source = '' }) {
++    const levelText = level === '-' ? '--' : `N${level}`;
++    const parts = [formatTime(now()), levelText, sanitize(tool, 40), sanitize(result, 40)];
++    const info = sanitize(detail);
++    if (info) parts.push(info);
++    if (source) parts.push(sanitize(source, 20));
++    const line = parts.join(' | ');
++    lines.push(line);
++    if (lines.length > keep) lines.splice(0, lines.length - keep);
++    persist(line);
++    return line;
++  }
++
++  const tail = (count = 50) => lines.slice(-Math.max(0, count));
++
++  return { record, tail, sanitize };
++}
++
++module.exports = { createJournal, sanitize, formatTime };
+diff -ruN a/desktop/lib/broker/schema.js b/desktop/lib/broker/schema.js
+--- a/desktop/lib/broker/schema.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/broker/schema.js	2026-12-02 02:58:10.771184453 +0000
+@@ -0,0 +1,102 @@
++'use strict';
++
++/**
++ * schema.js — validation stricte des arguments d'outils (sous-ensemble de JSON Schema).
++ *
++ * Règles :
++ *  - un argument non déclaré est refusé (pas d'ignorance silencieuse : `pressEnter` fait échouer l'appel) ;
++ *  - la valeur rendue est une copie qui ne contient que les propriétés déclarées ;
++ *  - types supportés : object, string, number, integer, boolean ;
++ *  - contraintes : required, enum, minLength, maxLength, pattern, minimum, maximum.
++ */
++
++const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
++const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
++
++function fail(error) {
++  return { ok: false, error };
++}
++
++function validateValue(spec, value, path) {
++  switch (spec.type) {
++    case 'string': {
++      if (typeof value !== 'string') return fail(`${path} doit être du texte`);
++      if (value.includes('\u0000')) return fail(`${path} contient un caractère interdit`);
++      if (spec.minLength != null && value.length < spec.minLength) return fail(`${path} est trop court`);
++      if (spec.maxLength != null && value.length > spec.maxLength) {
++        return fail(`${path} est trop long (${spec.maxLength} caractères au maximum)`);
++      }
++      if (spec.enum && !spec.enum.includes(value)) return fail(`${path} doit être l'une des valeurs : ${spec.enum.join(', ')}`);
++      if (spec.pattern && !new RegExp(spec.pattern).test(value)) return fail(`${path} a un format invalide`);
++      return { ok: true, value };
++    }
++    case 'number':
++    case 'integer': {
++      if (typeof value !== 'number' || !Number.isFinite(value)) return fail(`${path} doit être un nombre`);
++      if (spec.type === 'integer' && !Number.isInteger(value)) return fail(`${path} doit être un entier`);
++      if (spec.minimum != null && value < spec.minimum) return fail(`${path} est trop petit`);
++      if (spec.maximum != null && value > spec.maximum) return fail(`${path} est trop grand`);
++      return { ok: true, value };
++    }
++    case 'boolean':
++      return typeof value === 'boolean' ? { ok: true, value } : fail(`${path} doit être vrai ou faux`);
++    case 'object':
++      return validateObject(spec, value, path);
++    default:
++      return fail(`${path} : type de schéma inconnu (${spec.type})`);
++  }
++}
++
++function validateObject(schema, value, path) {
++  if (value === null || typeof value !== 'object' || Array.isArray(value)) return fail(`${path} doit être un objet`);
++  const properties = schema.properties || {};
++  const required = schema.required || [];
++  const out = {};
++
++  for (const key of Object.keys(value)) {
++    if (FORBIDDEN_KEYS.has(key) || !hasOwn(properties, key)) return fail(`argument inattendu : ${key}`);
++  }
++  for (const key of required) {
++    if (!hasOwn(value, key) || value[key] === undefined) return fail(`argument manquant : ${key}`);
++  }
++  for (const key of Object.keys(properties)) {
++    if (!hasOwn(value, key) || value[key] === undefined) continue;
++    const res = validateValue(properties[key], value[key], key);
++    if (!res.ok) return res;
++    out[key] = res.value;
++  }
++  return { ok: true, value: out };
++}
++
++/** @returns {{ok:true,value:object}|{ok:false,error:string}} */
++function validate(schema, value) {
++  const root = schema && schema.type ? schema : { type: 'object', properties: {}, required: [] };
++  return validateObject(root, value == null ? {} : value, 'arguments');
++}
++
++/** Représentation canonique (clés triées) : sert à l'empreinte d'une action. */
++function canonicalize(value) {
++  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
++  if (value && typeof value === 'object') {
++    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalize(value[k])}`).join(',')}}`;
++  }
++  return JSON.stringify(value === undefined ? null : value);
++}
++
++/** Convertit un schéma en déclaration de fonction pour l'API Gemini Live. */
++function toGeminiParameters(schema) {
++  const convert = (spec) => {
++    const out = { type: String(spec.type || 'object').toUpperCase() };
++    if (spec.description) out.description = spec.description;
++    if (spec.enum) out.enum = spec.enum.slice();
++    if (spec.type === 'object') {
++      out.properties = {};
++      for (const [key, child] of Object.entries(spec.properties || {})) out.properties[key] = convert(child);
++      if (spec.required && spec.required.length) out.required = spec.required.slice();
++    }
++    return out;
++  };
++  return convert(schema || { type: 'object', properties: {} });
++}
++
++module.exports = { validate, canonicalize, toGeminiParameters };
+diff -ruN a/desktop/lib/broker/tokens.js b/desktop/lib/broker/tokens.js
+--- a/desktop/lib/broker/tokens.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/broker/tokens.js	2026-12-02 02:58:10.771193513 +0000
+@@ -0,0 +1,62 @@
++'use strict';
++
++/**
++ * tokens.js — jetons de validation à usage unique pour les actions de niveau 2.
++ *
++ * Un jeton :
++ *  - n'est créé que par le processus principal, après un clic de l'utilisateur ;
++ *  - est lié à l'empreinte de l'action exacte (outil + arguments) ;
++ *  - ne sert qu'une fois : il est retiré dès qu'on le présente, même pour une autre action ;
++ *  - expire (60 s par défaut) ;
++ *  - est révoqué par l'arrêt d'urgence.
++ */
++
++const crypto = require('crypto');
++const { canonicalize } = require('./schema');
++
++function fingerprint(tool, args) {
++  return crypto.createHash('sha256').update(`${tool}\n${canonicalize(args)}`).digest('hex');
++}
++
++function createTokenStore({ ttlMs = 60000, now = Date.now, randomHex } = {}) {
++  const tokens = new Map();
++  const makeToken = randomHex || (() => crypto.randomBytes(32).toString('hex'));
++
++  function prune() {
++    const t = now();
++    for (const [token, entry] of tokens) if (entry.expiresAt <= t) tokens.delete(token);
++  }
++
++  /** @returns {{token:string, fingerprint:string, expiresAt:number}} */
++  function mint(tool, args) {
++    prune();
++    const token = makeToken();
++    const entry = { fingerprint: fingerprint(tool, args), expiresAt: now() + ttlMs };
++    tokens.set(token, entry);
++    return { token, ...entry };
++  }
++
++  /**
++   * Consomme un jeton pour une action donnée.
++   * @returns {{ok:true}|{ok:false,reason:'absent'|'inconnu'|'expiré'|'autre action'}}
++   */
++  function consume(token, tool, args) {
++    if (typeof token !== 'string' || !token) return { ok: false, reason: 'absent' };
++    const entry = tokens.get(token);
++    if (!entry) return { ok: false, reason: 'inconnu' };
++    tokens.delete(token); // usage unique : retiré dans tous les cas
++    if (entry.expiresAt <= now()) return { ok: false, reason: 'expiré' };
++    if (entry.fingerprint !== fingerprint(tool, args)) return { ok: false, reason: 'autre action' };
++    return { ok: true };
++  }
++
++  function revokeAll() {
++    const count = tokens.size;
++    tokens.clear();
++    return count;
++  }
++
++  return { mint, consume, revokeAll, size: () => { prune(); return tokens.size; } };
++}
++
++module.exports = { createTokenStore, fingerprint };
+diff -ruN a/desktop/lib/broker/tools.js b/desktop/lib/broker/tools.js
+--- a/desktop/lib/broker/tools.js	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/lib/broker/tools.js	2026-12-02 02:58:10.771201666 +0000
+@@ -0,0 +1,160 @@
++'use strict';
++
++/**
++ * tools.js — outils branchés sur le broker à l'étape 1 du cahier V2.2.
++ *
++ *   type_text   niveau 2  saisie dans le champ actif, jamais d'Entrée
++ *   see_screen  niveau 2  capture + analyse de l'écran (passera au niveau 1, armée par l'utilisateur,
++ *                         avec le module « yeux » de l'étape suivante)
++ *   open_url    niveau 1  ouvre une adresse http(s) ; domaine affiché ; pas exposé au modèle pour l'instant
++ *
++ * Les dépendances (Electron, Gemini, saisie clavier) sont injectées : rien ici n'importe Electron.
++ */
++
++const MAX_TYPE_CHARS = 5000;
++const MAX_URL_CHARS = 2048;
++const DEFAULT_SETTLE_MS = 250;
++
++const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text);
++
++/* ---------------------------------- URL ---------------------------------- */
++
++function isLocalHost(hostname) {
++  const host = String(hostname || '').toLowerCase();
++  if (!host) return true;
++  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
++  if (host.startsWith('[')) {
++    const v6 = host.slice(1, -1);
++    return v6 === '::1' || v6 === '::' || /^f[cd][0-9a-f]{2}:/.test(v6) || /^fe[89ab][0-9a-f]:/.test(v6) || v6.startsWith('::ffff:');
++  }
++  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
++  if (m) {
++    const [a, b] = [Number(m[1]), Number(m[2])];
++    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
++  }
++  return false;
++}
++
++/** @returns {{ok:true,url:URL}|{ok:false,error:string}} */
++function parseOpenUrl(raw, { allowLocal = false } = {}) {
++  const text = String(raw == null ? '' : raw).trim();
++  if (!text) return { ok: false, error: 'adresse vide' };
++  if (text.length > MAX_URL_CHARS) return { ok: false, error: 'adresse trop longue' };
++  let url;
++  try {
++    url = new URL(text);
++  } catch (_) {
++    return { ok: false, error: 'adresse invalide' };
++  }
++  if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: false, error: 'seules les adresses http(s) sont autorisées' };
++  if (url.username || url.password) return { ok: false, error: "l'adresse contient un identifiant" };
++  if (!url.hostname) return { ok: false, error: 'adresse sans domaine' };
++  if (!allowLocal && isLocalHost(url.hostname)) return { ok: false, error: 'adresse locale ou privée refusée' };
++  return { ok: true, url };
++}
++
++/* --------------------------------- outils -------------------------------- */
++
++function createDefaultTools({ typeText, screenVision, gemini, shell, getState, sleep, settleMs = DEFAULT_SETTLE_MS } = {}) {
++  const wait = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
++
++  const typeTextTool = {
++    name: 'type_text',
++    level: 2,
++    exposeToModel: true,
++    description:
++      "Propose d'écrire/coller du texte dans le champ de saisie où le curseur de l'utilisateur est actuellement actif. " +
++      "L'utilisateur doit confirmer dans une boîte de dialogue ; aucune touche Entrée n'est envoyée.",
++    parameters: {
++      type: 'object',
++      properties: {
++        text: {
++          type: 'string',
++          minLength: 1,
++          maxLength: MAX_TYPE_CHARS,
++          description: 'Le texte exact à écrire dans le champ de saisie actif.'
++        }
++      },
++      required: ['text']
++    },
++    approvalTitle: 'Saisir ce texte dans la fenêtre active ?',
++    confirmLabel: 'Saisir le texte',
++    approvalNote: 'Aucune touche Entrée ne sera envoyée.',
++    precheck: (args) => (args.text.trim() ? null : 'texte vide'),
++    describe: (args) => ({ summary: `${args.text.length} caractères`, preview: `« ${clip(args.text, 160)} »` }),
++    async run(args, ctx) {
++      // Laisse Windows rendre le focus à la fenêtre qui était active avant la boîte de dialogue.
++      await wait(settleMs);
++      if (ctx.signal.aborted) return { ok: false, error: 'Arrêt demandé.' };
++      return typeText.typeIntoActiveField(args.text, { pressEnter: false });
++    },
++    modelResult: (result) => ({ typedChars: result && result.typedChars })
++  };
++
++  const seeScreenTool = {
++    name: 'see_screen',
++    level: 2,
++    exposeToModel: true,
++    verifies: true,
++    description: "Capture et analyse l'écran actuel de l'utilisateur pour décrire ce qui y est affiché.",
++    parameters: {
++      type: 'object',
++      properties: {
++        question: {
++          type: 'string',
++          maxLength: 300,
++          description: "Question précise sur ce qu'il faut regarder à l'écran."
++        }
++      }
++    },
++    approvalTitle: "Laisser Sarra regarder l'écran ?",
++    confirmLabel: 'Regarder',
++    approvalNote: "Une image de l'écran sera envoyée à Gemini pour être analysée. Elle n'est pas enregistrée.",
++    describe: (args) => ({
++      summary: args.question ? `capture, question de ${args.question.length} caractères` : 'capture sans question',
++      preview: args.question ? `Question : « ${clip(args.question, 160)} »` : "Décrire ce qui est affiché à l'écran."
++    }),
++    async run(args, ctx) {
++      const res = await screenVision.analyzeCurrentScreen({
++        state: getState(),
++        prompt: args.question || "Décris brièvement ce qui est affiché à l'écran.",
++        gemini,
++        maxWidth: 1280,
++        quality: 75
++      });
++      if (ctx.signal.aborted) return { ok: false, error: 'Arrêt demandé.' };
++      return res;
++    },
++    modelResult: (result) => ({ text: result && result.text })
++  };
++
++  const openUrlTool = {
++    name: 'open_url',
++    level: 1,
++    exposeToModel: false,
++    description: 'Ouvre une adresse http(s) dans le navigateur par défaut ; le domaine est affiché.',
++    parameters: {
++      type: 'object',
++      properties: { url: { type: 'string', minLength: 1, maxLength: MAX_URL_CHARS, description: "L'adresse à ouvrir." } },
++      required: ['url']
++    },
++    precheck: (args, ctx) => {
++      const parsed = parseOpenUrl(args.url, { allowLocal: ctx && ctx.source === 'ui' });
++      return parsed.ok ? null : parsed.error;
++    },
++    describe: (args) => {
++      const parsed = parseOpenUrl(args.url, { allowLocal: true });
++      return { summary: parsed.ok ? `ouvre ${parsed.url.hostname}` : 'adresse invalide', preview: parsed.ok ? parsed.url.href : '' };
++    },
++    async run(args) {
++      const parsed = parseOpenUrl(args.url, { allowLocal: true });
++      if (!parsed.ok) return { ok: false, error: parsed.error };
++      await shell.openExternal(parsed.url.href);
++      return { ok: true, host: parsed.url.hostname };
++    }
++  };
++
++  return [typeTextTool, seeScreenTool, openUrlTool];
++}
++
++module.exports = { createDefaultTools, parseOpenUrl, isLocalHost, MAX_TYPE_CHARS };
+diff -ruN a/desktop/main.js b/desktop/main.js
+--- a/desktop/main.js	2026-12-02 02:58:10.767902297 +0000
++++ b/desktop/main.js	2026-12-02 02:58:10.771272806 +0000
+@@ -33,7 +33,8 @@
+   Menu,
+   shell,
+   dialog,
+-  safeStorage
++  safeStorage,
++  Notification
+ } = require('electron');
+ 
+ const fs = require('fs');
+@@ -48,7 +49,7 @@
+ const { resolveStaticPath } = require('./lib/static-guard');
+ const { cspHeader } = require('./lib/csp');
+ const { createPermissionPolicy, sameOrigin } = require('./lib/permissions');
+-const { createTypingGuard } = require('./lib/typing-guard');
++const { createBrokerRuntime } = require('./lib/broker');
+ const { TtsHostBridge, DEFAULT_HOST, DEFAULT_PORT } = require('./lib/tts-bridge');
+ const { LiveManager } = require('./live');
+ const { composeLiveInstruction } = require('./lib/live-instruction');
+@@ -71,6 +72,7 @@
+ const SHORTCUT_TOGGLE_SETTINGS = 'CommandOrControl+Shift+K';
+ const SHORTCUT_INTERACTIVE_LOCK = 'CommandOrControl+Shift+L';
+ const SHORTCUT_QUIT = 'CommandOrControl+Shift+Q';
++const SHORTCUT_STOP = 'CommandOrControl+Shift+X';   // arrêt d'urgence du broker
+ 
+ const isDev = !app.isPackaged;
+ 
+@@ -125,28 +127,85 @@
+   }
+ });
+ 
+-/* Toute saisie dans une autre application passe par une confirmation native (niveau 2). */
+-const typingGuard = createTypingGuard({
+-  typeText,
+-  confirm: async ({ text, source }) => {
+-    const origin = source === 'live'
+-      ? 'Sarra le demande à voix haute.'
+-      : source === 'chat'
+-        ? 'Commande « écris … » du chat.'
+-        : "Demande venue d'une fenêtre de l'application.";
+-    const preview = text.length > 160 ? `${text.slice(0, 160)}…` : text;
+-    const { response } = await dialog.showMessageBox({
+-      type: 'question',
+-      title: 'Sarra',
+-      message: 'Saisir ce texte dans la fenêtre active ?',
+-      detail: `${origin}\n\n« ${preview} »\n\nAucune touche Entrée ne sera envoyée.`,
+-      buttons: ['Annuler', 'Saisir le texte'],
+-      defaultId: 0,
+-      cancelId: 0,
+-      noLink: true
+-    });
+-    return response === 1;
++/* -------------------------------------------------------------------------- */
++/* Broker d'outils (cahier V2.2, §3 et §4)                                    */
++/* -------------------------------------------------------------------------- */
++
++/* Confirmation de niveau 2 : boîte native du processus principal, jamais le modèle ni un « oui » prononcé. */
++async function requestApproval({ title, confirmLabel, note, preview, source, signal }) {
++  const origin = source === 'live'
++    ? 'Sarra le demande à voix haute.'
++    : source === 'chat'
++      ? 'Commande « écris … » du chat.'
++      : "Demande venue d'une fenêtre de l'application.";
++  const detail = [origin, preview, note, 'Cette autorisation ne vaut que pour cette action, une seule fois.']
++    .filter(Boolean)
++    .join('\n\n');
++  const { response } = await dialog.showMessageBox({
++    type: 'question',
++    title: 'Sarra',
++    message: title,
++    detail,
++    buttons: ['Annuler', confirmLabel],
++    defaultId: 0,
++    cancelId: 0,
++    noLink: true,
++    signal
++  });
++  return response === 1;
++}
++
++function journalFilePath() {
++  try {
++    return path.join(app.getPath('userData'), 'journal', 'sarra-journal.log');
++  } catch (_) {
++    return null;
+   }
++}
++
++function notifyAction({ tool, summary, source }) {
++  if (source === 'ui') return; // clic de l'utilisateur lui-même : pas de notification, le journal suffit
++  const body = `${tool}${summary ? ` — ${summary}` : ''}`;
++  broadcast('broker:event', { kind: 'action', tool, summary, ts: Date.now() });
++  try {
++    if (Notification.isSupported()) new Notification({ title: 'Sarra', body, silent: true }).show();
++  } catch (_) { /* notification facultative */ }
++}
++
++const { broker, journal } = createBrokerRuntime({
++  journalFile: journalFilePath(),
++  requestApproval,
++  onNotify: notifyAction,
++  onTaskDone: (task) => broadcast('broker:event', { kind: 'task-done', ...task, result: undefined, ts: Date.now() }),
++  typeText,
++  screenVision,
++  gemini,
++  shell,
++  getState: () => store.state,
++  logger: console
++});
++
++/* L'arrêt d'urgence coupe aussi la capture d'écran (vision éteinte, dernière image oubliée). */
++broker.onStop(() => {
++  const res = screenVision.setEnabled(false);
++  broadcast('screen:status', res);
++});
++
++/** Arrêt d'urgence : tâches, confirmation en cours, jetons, partage d'écran, voix. */
++function emergencyStop(origin) {
++  const res = broker.stopAll(`arrêt demandé (${origin})`);
++  try { if (tts) tts.stop(); } catch (_) { /* la voix peut déjà être arrêtée */ }
++  broadcast('broker:event', { kind: 'stopped', origin, ...res, ts: Date.now() });
++  return res;
++}
++
++/** Forme historique des réponses d'interface (`ok`, `declined`, `error`, `typedChars`). */
++const uiResult = (res) => ({
++  ok: Boolean(res && res.ok),
++  declined: Boolean(res && res.status === 'declined'),
++  stopped: Boolean(res && res.status === 'stopped'),
++  error: res && res.error,
++  ...(res && res.result && typeof res.result === 'object' && res.result.typedChars != null ? { typedChars: res.result.typedChars } : {})
+ });
+ 
+ /* -------------------------------------------------------------------------- */
+@@ -373,7 +432,7 @@
+   avatarWindow.on('focus', () => alive(avatarWindow) && avatarWindow.setAlwaysOnTop(true, 'screen-saver'));
+ 
+   avatarWindow.webContents.setWindowOpenHandler(({ url }) => {
+-    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
++    void broker.request({ tool: 'open_url', args: { url } }, { source: 'ui' });
+     return { action: 'deny' };
+   });
+ 
+@@ -869,6 +928,8 @@
+   /* ---------------- Menu contextuel de l'avatar ---------------- */
+   ipcMain.on('app:menu', (event) => {
+     const menu = Menu.buildFromTemplate([
++      { label: 'Arrêt d’urgence', accelerator: SHORTCUT_STOP, click: () => emergencyStop('menu') },
++      { type: 'separator' },
+       { label: 'Réglages…', accelerator: SHORTCUT_TOGGLE_SETTINGS, click: () => toggleSettingsWindow(true) },
+       { label: 'Recentrer l’avatar', click: () => recenterAvatar() },
+       { type: 'separator' },
+@@ -908,14 +969,8 @@
+   // Voix en ligne (Gemini/Edge/ElevenLabs) : non implémenté ici, l'app retombe
+   // Synthèse vocale unifiée (`free-voice-api` : POST /v1/audio/speech) si clé unifiée configurée
+   ipcMain.handle('shell:open-external', async (event, targetUrl) => {
+-    const u = String(targetUrl || '').trim();
+-    if (!/^https?:\/\//i.test(u)) return { ok: false, error: 'URL invalide' };
+-    try {
+-      await shell.openExternal(u);
+-      return { ok: true };
+-    } catch (err) {
+-      return { ok: false, error: err && err.message ? err.message : String(err) };
+-    }
++    const res = await broker.request({ tool: 'open_url', args: { url: String(targetUrl || '').trim() } }, { source: 'ui' });
++    return res.ok ? { ok: true } : { ok: false, error: res.error || 'URL invalide' };
+   });
+ 
+   const modelTestLogPath = path.join(ROOT, 'model-test.log');
+@@ -979,10 +1034,21 @@
+     };
+   });
+ 
++  /* ---------------- Broker d'outils ---------------- */
++  // Un jeton envoyé depuis l'interface est ignoré : seule la confirmation native en crée un.
++  ipcMain.handle('tools:invoke', async (event, payload = {}) => {
++    const res = await broker.request({ tool: payload && payload.tool, args: payload && payload.args }, { source: 'ipc' });
++    return broker.forModel(res);
++  });
++  ipcMain.handle('tools:stop', () => emergencyStop('interface'));
++  ipcMain.handle('tools:status', () => broker.status());
++  ipcMain.handle('tools:journal', (event, count) => journal.tail(Math.min(200, Math.max(1, Number(count) || 50))));
++
+   /* ---------------- Module Type Text (saisie dans le champ actif) ---------------- */
+   ipcMain.handle('keyboard:type', async (event, payload = {}) => {
+-    // `pressEnter` n'est plus accepté ; la saisie passe par la confirmation native.
+-    return typingGuard.guardedType(payload.text, { source: 'ipc' });
++    // Seul `text` est lu : `pressEnter` n'existe plus. Niveau 2 : confirmation native avant toute saisie.
++    const res = await broker.request({ tool: 'type_text', args: { text: payload && payload.text } }, { source: 'ipc' });
++    return uiResult(res);
+   });
+ 
+   /* ---------------- Vision Proxy & Screen Vision Module (ON/OFF) ---------------- */
+@@ -992,20 +1058,15 @@
+     broadcast('screen:status', res);
+     return res;
+   });
+-  ipcMain.handle('screen:capture', async (event, opts = {}) => screenVision.capturePrimaryScreen(opts));
++  // Plus de capture brute vers l'interface : l'image ne quitte pas le processus principal (étape « yeux » à venir).
++  ipcMain.handle('screen:capture', async () => ({
++    ok: false,
++    error: "Capture directe désactivée : utilisez l'outil see_screen (confirmation requise)."
++  }));
+   ipcMain.handle('screen:analyze', async (event, payload = {}) => {
+-    try {
+-      return await screenVision.analyzeCurrentScreen({
+-        state: store.state,
+-        prompt: payload.prompt,
+-        gemini,
+-        maxWidth: payload.maxWidth,
+-        quality: payload.quality
+-      });
+-    } catch (error) {
+-      logError('screen:analyze', error);
+-      return { ok: false, error: error.message || 'Screen analysis failed' };
+-    }
++    const question = String((payload && payload.prompt) || '').slice(0, 300);
++    const res = await broker.request({ tool: 'see_screen', args: question ? { question } : {} }, { source: 'ipc' });
++    return res.ok ? { ok: true, text: res.result && res.result.text } : uiResult(res);
+   });
+ 
+   ipcMain.handle('vision:analyze', async (event, payload = {}) => {
+@@ -1026,6 +1087,7 @@
+ 
+   /* ---------------- IA : Clé Unifiée / Gemini / Groq (+ screen-vision & type-text) ---------------- */
+   ipcMain.handle('ai:generate', async (event, payload = {}) => {
++    broker.newSequence();
+     try {
+       const promptText = String(payload.prompt || '').trim();
+       // Commande directe d'écriture dans le champ actif ("écris ...", "tape ...")
+@@ -1033,9 +1095,9 @@
+       if (typeMatch && typeMatch[1]) {
+         const toType = typeMatch[1].replace(/\s+dans le champ.*$/i, '').trim();
+         if (toType) {
+-          const typed = await typingGuard.guardedType(toType, { source: 'chat' });
++          const typed = uiResult(await broker.request({ tool: 'type_text', args: { text: toType } }, { source: 'chat' }));
+           const replyText = typed.ok
+-            ? "C'est écrit dans le champ."
++            ? "Texte envoyé au champ actif, je ne peux pas vérifier le résultat."
+             : typed.declined
+               ? "D'accord, je n'écris rien."
+               : `Impossible d'écrire : ${typed.error}`;
+@@ -1052,6 +1114,7 @@
+       const wantsScreen = payload.includeScreen === true && (!hasUnifiedKey || hasGeminiKey);
+       if (wantsScreen) {
+         try {
++          journal.record({ tool: 'capture_chat', level: 1, result: 'envoyé', detail: 'capture demandée par le message (includeScreen)', source: 'chat' });
+           const cap = await screenVision.capturePrimaryScreen();
+           if (cap.ok) {
+             const visionRes = await gemini.generateVisionReply({
+@@ -1198,32 +1261,11 @@
+       instruction,
+       owner,
+       emit: (liveEvent) => {
+-        // 0) Outils serveur `type_text` & `see_screen` (à la demande, sans jamais perturber l'audio Live)
+-        if (liveEvent.type === 'tool-call' && liveEvent.name === 'type_text') {
+-          const textArg = String((liveEvent.args && liveEvent.args.text) || '');
+-          console.log(`[type-text] saisie demandée par le modèle (${textArg.length} car.) : confirmation requise`);
+-          void typingGuard.guardedType(textArg, { source: 'live' }).then((res) => {
+-            liveManager.sendToolResponse(liveEvent.sessionId, liveEvent.toolCallId, 'type_text', res);
+-          });
+-          return;
+-        }
+-        if (liveEvent.type === 'tool-call' && liveEvent.name === 'see_screen') {
+-          const question = String((liveEvent.args && liveEvent.args.question) || "Décris brièvement ce qui est affiché à l'écran.");
+-          console.log(`[screen-vision] analyse demandée : ${question.slice(0, 80)}`);
+-          void screenVision.analyzeCurrentScreen({
+-            state: store.state,
+-            prompt: question,
+-            gemini,
+-            maxWidth: 1280,
+-            quality: 75
+-          }).then((res) => {
+-            console.log(`[screen-vision] ${res.ok ? '✅' : '⚠️'} réponse prête`);
+-            liveManager.sendToolResponse(liveEvent.sessionId, liveEvent.toolCallId, 'see_screen', res);
+-          }).catch((err) => {
+-            liveManager.sendToolResponse(liveEvent.sessionId, liveEvent.toolCallId, 'see_screen', {
+-              ok: false,
+-              error: err?.message || 'Erreur analyse écran'
+-            });
++        // 0) Outils du broker (`type_text`, `see_screen`) : le modèle n'a aucun autre canal vers les mains et les yeux.
++        if (liveEvent.type === 'tool-call' && broker.isModelTool(liveEvent.name)) {
++          console.log(`[broker] outil demandé par le modèle : ${liveEvent.name}`);
++          void broker.request({ tool: liveEvent.name, args: liveEvent.args }, { source: 'live' }).then((res) => {
++            liveManager.sendToolResponse(liveEvent.sessionId, liveEvent.toolCallId, liveEvent.name, broker.forModel(res));
+           });
+           return;
+         }
+@@ -1235,6 +1277,7 @@
+         const session = liveSessions.get(liveEvent.sessionId) || turnBuffer;
+         if (liveEvent.type === 'input-text' && liveEvent.finished && liveEvent.text) {
+           session.input = liveEvent.text;
++          broker.newSequence();
+         }
+         if (liveEvent.type === 'text' && liveEvent.text) {
+           session.output = session.output || [];
+@@ -1403,16 +1446,14 @@
+     shortcuts: {
+       toggleSettings: SHORTCUT_TOGGLE_SETTINGS,
+       interactiveLock: SHORTCUT_INTERACTIVE_LOCK,
+-      quit: SHORTCUT_QUIT
++      quit: SHORTCUT_QUIT,
++      stop: SHORTCUT_STOP
+     }
+   }));
+ 
+-  ipcMain.handle('app:open-external', (event, url) => {
+-    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+-      shell.openExternal(url);
+-      return true;
+-    }
+-    return false;
++  ipcMain.handle('app:open-external', async (event, url) => {
++    const res = await broker.request({ tool: 'open_url', args: { url: typeof url === 'string' ? url : '' } }, { source: 'ui' });
++    return res.ok === true;
+   });
+ 
+   ipcMain.handle('app:quit', () => {
+@@ -1451,6 +1492,7 @@
+     broadcast('click-through:locked', clickThrough.interactiveLocked);
+   }, 'interactive');
+   register(SHORTCUT_QUIT, () => quitApp(), 'quit');
++  register(SHORTCUT_STOP, () => emergencyStop('raccourci'), 'stop');
+ }
+ 
+ function quitApp() {
+@@ -1498,7 +1540,7 @@
+       contents.on('will-navigate', (ev, url) => {
+         if (sameOrigin(url, baseUrl)) return;
+         ev.preventDefault();
+-        if (/^https?:\/\//i.test(url)) shell.openExternal(url);
++        if (/^https?:\/\//i.test(url)) void broker.request({ tool: 'open_url', args: { url } }, { source: 'ui' });
+       });
+     });
+ 
+diff -ruN a/desktop/preload.js b/desktop/preload.js
+--- a/desktop/preload.js	2026-12-02 02:58:10.767941326 +0000
++++ b/desktop/preload.js	2026-12-02 02:58:10.771301527 +0000
+@@ -261,6 +261,7 @@
+       'tts:voices',
+       'tts:event',
+       'live:event',
++      'broker:event',
+       'vrm:missing',
+       'vrm:status',
+       'click-through:changed',
+@@ -327,6 +328,12 @@
+   setScreenVision: (enabled) => ipcRenderer.invoke('screen:set-enabled', Boolean(enabled)),
+   getScreenVisionStatus: () => ipcRenderer.invoke('screen:status'),
+ 
++  /* Broker d'outils : confirmation native pour les actions de niveau 2, arrêt d'urgence, journal */
++  invokeTool: (tool, args) => ipcRenderer.invoke('tools:invoke', { tool, args: args || {} }),
++  stopAllTools: () => ipcRenderer.invoke('tools:stop'),
++  getToolsStatus: () => ipcRenderer.invoke('tools:status'),
++  getActionJournal: (count) => ipcRenderer.invoke('tools:journal', count),
++
+   /* Module Type Text (saisie dans le champ actif) */
+   typeText: (text, opts = {}) => ipcRenderer.invoke('keyboard:type', { text, ...(opts || {}) }),
+ 
+diff -ruN a/desktop/tests/broker.test.cjs b/desktop/tests/broker.test.cjs
+--- a/desktop/tests/broker.test.cjs	1970-01-01 00:00:00.000000000 +0000
++++ b/desktop/tests/broker.test.cjs	2026-12-02 02:58:10.771222181 +0000
+@@ -0,0 +1,641 @@
++'use strict';
++
++/**
++ * Tests du broker d'outils (cahier V2.2, §10 étape 1 « broker »).
++ * Lancer :  node --test desktop/tests/broker.test.cjs
++ *
++ * Critères visés :
++ *  1. un appel de niveau 2 sans jeton est refusé et journalisé ;
++ *  2. un jeton ne sert qu'une fois et pour une seule action ;
++ *  3. le raccourci d'arrêt coupe les tâches en cours et tout partage d'écran.
++ */
++
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++
++const BROKER_DIR = path.join(__dirname, '..', 'lib', 'broker');
++const { createBroker } = require(path.join(BROKER_DIR, 'broker.js'));
++const { createJournal, sanitize } = require(path.join(BROKER_DIR, 'journal.js'));
++const { createTokenStore } = require(path.join(BROKER_DIR, 'tokens.js'));
++const { validate, toGeminiParameters } = require(path.join(BROKER_DIR, 'schema.js'));
++const { createDefaultTools, parseOpenUrl, isLocalHost } = require(path.join(BROKER_DIR, 'tools.js'));
++
++const silent = { warn() {}, error() {}, log() {} };
++const tick = () => new Promise((resolve) => setImmediate(resolve));
++
++/** Fabrique un broker avec de faux outils et une fausse confirmation. */
++function makeBroker({ approve = true, tools, now, tokenStore, maxSequenceActions, sequenceIdleMs } = {}) {
++  const log = { ran: [], approvals: [], notified: [], tasksDone: [], minted: [] };
++  const clock = { t: 1700000000000 };
++  const nowFn = now || (() => clock.t);
++  const store = tokenStore || createTokenStore({ now: nowFn });
++  const spyStore = {
++    mint: (tool, args) => { const m = store.mint(tool, args); log.minted.push(m.token); return m; },
++    consume: (...a) => store.consume(...a),
++    revokeAll: () => store.revokeAll(),
++    size: () => store.size()
++  };
++  const journal = createJournal({ now: nowFn, logger: silent });
++  const defaults = [
++    {
++      name: 'lvl1', level: 1, exposeToModel: true,
++      parameters: { type: 'object', properties: { n: { type: 'integer', minimum: 0, maximum: 9 } }, required: ['n'] },
++      describe: (a) => ({ summary: `n=${a.n}` }),
++      run: async (a) => { log.ran.push(['lvl1', a]); return { ok: true, n: a.n }; }
++    },
++    {
++      name: 'lvl2', level: 2, exposeToModel: true,
++      parameters: { type: 'object', properties: { text: { type: 'string', maxLength: 50 } }, required: ['text'] },
++      describe: (a) => ({ summary: `${a.text.length} car.`, preview: a.text }),
++      run: async (a) => { log.ran.push(['lvl2', a]); return { ok: true, typedChars: a.text.length }; },
++      modelResult: (r) => ({ typedChars: r.typedChars })
++    },
++    {
++      name: 'lvl3', level: 3, exposeToModel: true,
++      parameters: { type: 'object', properties: {} }
++    }
++  ];
++  let approveImpl = typeof approve === 'function' ? approve : async () => approve;
++  const broker = createBroker({
++    tools: tools || defaults,
++    journal,
++    tokenStore: spyStore,
++    now: nowFn,
++    maxSequenceActions,
++    sequenceIdleMs,
++    requestApproval: async (req) => { log.approvals.push(req); return approveImpl(req); },
++    onNotify: (n) => log.notified.push(n),
++    onTaskDone: (t) => log.tasksDone.push(t),
++    logger: silent
++  });
++  return { broker, journal, log, clock, store, setApprove: (fn) => { approveImpl = fn; } };
++}
++
++/* ------------------------------------------------------------------------ */
++/* Schémas                                                                    */
++/* ------------------------------------------------------------------------ */
++
++test('schema : un argument non déclaré est refusé (pressEnter ne passe plus)', () => {
++  const schema = { type: 'object', properties: { text: { type: 'string', minLength: 1, maxLength: 5 } }, required: ['text'] };
++  assert.equal(validate(schema, { text: 'abc' }).ok, true);
++  assert.match(validate(schema, { text: 'abc', pressEnter: true }).error, /inattendu : pressEnter/);
++  assert.match(validate(schema, {}).error, /manquant : text/);
++  assert.match(validate(schema, { text: 42 }).error, /texte/);
++  assert.match(validate(schema, { text: 'abcdefg' }).error, /trop long/);
++  assert.match(validate(schema, { text: 'a\u0000b' }).error, /interdit/);
++  assert.equal(validate(schema, JSON.parse('{"__proto__": {"x": 1}, "text": "a"}')).ok, false);
++  assert.equal(validate(schema, 'texte').ok, false);
++  assert.equal(validate(schema, null).ok, false, 'null = objet vide, donc argument manquant');
++  const copy = validate(schema, { text: 'abc' }).value;
++  assert.deepEqual(copy, { text: 'abc' });
++});
++
++test('schema : toGeminiParameters produit la forme attendue par l\'API Live', () => {
++  const out = toGeminiParameters({
++    type: 'object',
++    properties: { emotion: { type: 'string', enum: ['joy'], description: 'x' }, level: { type: 'number' } },
++    required: ['emotion']
++  });
++  assert.deepEqual(out, {
++    type: 'OBJECT',
++    properties: { emotion: { type: 'STRING', enum: ['joy'], description: 'x' }, level: { type: 'NUMBER' } },
++    required: ['emotion']
++  });
++});
++
++/* ------------------------------------------------------------------------ */
++/* Jetons                                                                     */
++/* ------------------------------------------------------------------------ */
++
++test('jetons : un jeton ne sert qu\'une fois', () => {
++  const store = createTokenStore();
++  const { token } = store.mint('lvl2', { text: 'a' });
++  assert.equal(store.consume(token, 'lvl2', { text: 'a' }).ok, true);
++  const again = store.consume(token, 'lvl2', { text: 'a' });
++  assert.equal(again.ok, false);
++  assert.equal(again.reason, 'inconnu');
++});
++
++test('jetons : lié à l\'action exacte, et brûlé s\'il est présenté pour une autre', () => {
++  const store = createTokenStore();
++  const { token } = store.mint('lvl2', { text: 'a' });
++  assert.equal(store.consume(token, 'lvl2', { text: 'b' }).reason, 'autre action');
++  assert.equal(store.consume(token, 'lvl2', { text: 'a' }).ok, false, 'le jeton est déjà brûlé');
++  const other = store.mint('lvl2', { text: 'a' });
++  assert.equal(store.consume(other.token, 'lvl1', { text: 'a' }).reason, 'autre action', 'autre outil');
++});
++
++test('jetons : l\'ordre des clés ne change pas l\'empreinte, l\'expiration est respectée', () => {
++  let t = 1000;
++  const store = createTokenStore({ ttlMs: 500, now: () => t });
++  const a = store.mint('x', { a: 1, b: 2 });
++  assert.equal(store.consume(a.token, 'x', { b: 2, a: 1 }).ok, true);
++  const b = store.mint('x', { a: 1 });
++  t += 501;
++  assert.equal(store.consume(b.token, 'x', { a: 1 }).reason, 'expiré');
++  assert.equal(store.consume('', 'x', {}).reason, 'absent');
++  assert.equal(store.consume(undefined, 'x', {}).reason, 'absent');
++});
++
++/* ------------------------------------------------------------------------ */
++/* Journal                                                                    */
++/* ------------------------------------------------------------------------ */
++
++test('journal : une ligne lisible, sans secret, sans image, sans texte long', () => {
++  const journal = createJournal({ now: () => 1700000000000, logger: silent });
++  const line = journal.record({
++    tool: 'type_text',
++    level: 2,
++    result: 'refusé',
++    detail: 'clé AIzaSyA1234567890abcdefghijklmnop et fva_live_abcdef123456 et data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD\nsuite',
++    source: 'live'
++  });
++  assert.match(line, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| N2 \| type_text \| refusé \| /);
++  assert.ok(line.endsWith('| live'));
++  assert.ok(!line.includes('\n'));
++  assert.ok(!line.includes('AIzaSy'));
++  assert.ok(!line.includes('fva_live_'));
++  assert.ok(!line.includes('/9j/'));
++  assert.equal(sanitize('mot '.repeat(200)).length, 120);
++  assert.ok(!sanitize('QUJD'.repeat(40)).includes('QUJDQUJD'), 'un long bloc base64 est masqué');
++  assert.equal(sanitize('a | b'), 'a ¦ b', 'le séparateur ne casse pas la ligne');
++});
++
++test('journal : écrit dans un fichier, tourne au-delà de la taille max, survit à une erreur disque', () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sarra-journal-'));
++  try {
++    const file = path.join(dir, 'sous', 'journal.log');
++    const journal = createJournal({ file, maxBytes: 200, logger: silent });
++    for (let i = 0; i < 12; i += 1) journal.record({ tool: 'lvl1', level: 1, result: 'ok', detail: `ligne ${i}` });
++    assert.ok(fs.existsSync(file));
++    assert.ok(fs.existsSync(`${file}.1`), 'rotation');
++    assert.equal(journal.tail(3).length, 3);
++
++    const warnings = [];
++    const broken = createJournal({
++      file: path.join(dir, 'x.log'),
++      fsImpl: { ...fs, appendFileSync: () => { throw new Error('disque plein'); } },
++      logger: { ...silent, warn: (m) => warnings.push(m) }
++    });
++    assert.doesNotThrow(() => broken.record({ tool: 't', level: 1, result: 'ok' }));
++    broken.record({ tool: 't', level: 1, result: 'ok' });
++    assert.equal(warnings.length, 1, 'un seul avertissement');
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 1 : niveau 2 sans jeton                                            */
++/* ------------------------------------------------------------------------ */
++
++test('critère 1 : un appel de niveau 2 sans jeton est refusé et journalisé', async () => {
++  const { broker, journal, log } = makeBroker();
++  const res = await broker.invoke({ tool: 'lvl2', args: { text: 'bonjour' }, source: 'live' });
++  assert.equal(res.ok, false);
++  assert.equal(res.status, 'approval_required');
++  assert.equal(log.ran.length, 0, 'rien n\'est exécuté');
++  const lines = journal.tail();
++  assert.equal(lines.length, 1);
++  assert.match(lines[0], /\| N2 \| lvl2 \| refusé \| sans jeton \| live$/);
++});
++
++test('critère 1 : un jeton inventé est refusé et journalisé', async () => {
++  const { broker, journal, log } = makeBroker();
++  const res = await broker.invoke({ tool: 'lvl2', args: { text: 'x' }, token: 'a'.repeat(64), source: 'ipc' });
++  assert.equal(res.ok, false);
++  assert.equal(log.ran.length, 0);
++  assert.match(journal.tail()[0], /jeton refusé \(inconnu\)/);
++});
++
++test('critère 1 : le modèle ne peut pas fournir son propre jeton via request()', async () => {
++  const { broker, log } = makeBroker({ approve: false });
++  const res = await broker.request({ tool: 'lvl2', args: { text: 'x' }, token: 'a'.repeat(64) }, { source: 'live' });
++  assert.equal(res.status, 'declined');
++  assert.equal(log.approvals.length, 1, 'la confirmation native est toujours demandée');
++  assert.equal(log.ran.length, 0);
++});
++
++test('niveau 3 refusé même demandé, outil inconnu refusé, arguments invalides refusés (tout journalisé)', async () => {
++  const { broker, journal, log } = makeBroker();
++  assert.equal((await broker.request({ tool: 'lvl3', args: {} }, { source: 'live' })).status, 'refused');
++  assert.equal((await broker.request({ tool: 'rm_rf', args: {} }, { source: 'live' })).status, 'refused');
++  assert.equal((await broker.request({ tool: 'lvl2', args: { text: 'x', pressEnter: true } }, { source: 'live' })).status, 'refused');
++  assert.equal((await broker.request({ tool: 42, args: {} }, { source: 'live' })).status, 'refused');
++  assert.equal(log.approvals.length, 0, 'aucune boîte de dialogue pour un appel invalide');
++  assert.equal(log.ran.length, 0);
++  const text = journal.tail().join('\n');
++  assert.match(text, /niveau 3 : action interdite/);
++  assert.match(text, /outil inconnu/);
++  assert.match(text, /inattendu : pressEnter/);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 2 : usage unique et lié à l'action                                 */
++/* ------------------------------------------------------------------------ */
++
++test('critère 2 : après un clic, l\'action s\'exécute une fois ; rejouer le jeton est refusé', async () => {
++  const { broker, log, journal } = makeBroker();
++  const res = await broker.request({ tool: 'lvl2', args: { text: 'bonjour' } }, { source: 'chat' });
++  assert.equal(res.ok, true);
++  assert.equal(res.status, 'done');
++  assert.equal(log.ran.length, 1);
++  assert.equal(log.minted.length, 1);
++
++  const replay = await broker.invoke({ tool: 'lvl2', args: { text: 'bonjour' }, token: log.minted[0] });
++  assert.equal(replay.ok, false);
++  assert.equal(log.ran.length, 1, 'pas de seconde exécution');
++  assert.match(journal.tail().join('\n'), /jeton refusé \(inconnu\)/);
++});
++
++test('critère 2 : le jeton d\'une action ne sert pas pour une autre action', async () => {
++  const { broker, log, store, journal } = makeBroker();
++  const { token } = store.mint('lvl2', { text: 'inoffensif' });
++  const res = await broker.invoke({ tool: 'lvl2', args: { text: 'dangereux' }, token });
++  assert.equal(res.ok, false);
++  assert.equal(log.ran.length, 0);
++  assert.match(journal.tail()[0], /jeton refusé \(autre action\)/);
++  const retry = await broker.invoke({ tool: 'lvl2', args: { text: 'inoffensif' }, token });
++  assert.equal(retry.ok, false, 'le jeton a été brûlé par la tentative');
++});
++
++test('critère 2 : un jeton expiré est refusé', async () => {
++  const { broker, log, store, clock } = makeBroker();
++  const { token } = store.mint('lvl2', { text: 'a' });
++  clock.t += 61000;
++  const res = await broker.invoke({ tool: 'lvl2', args: { text: 'a' }, token });
++  assert.equal(res.ok, false);
++  assert.equal(log.ran.length, 0);
++});
++
++test('refus de l\'utilisateur : rien ne s\'exécute, aucun jeton ne reste', async () => {
++  const { broker, log, journal, store } = makeBroker({ approve: false });
++  const res = await broker.request({ tool: 'lvl2', args: { text: 'a' } }, { source: 'live' });
++  assert.equal(res.status, 'declined');
++  assert.equal(log.ran.length, 0);
++  assert.equal(log.minted.length, 0);
++  assert.equal(store.size(), 0);
++  assert.match(journal.tail().join('\n'), /refusé \(utilisateur\)/);
++  assert.deepEqual(broker.forModel(res), { ok: false, status: 'declined', error: "L'utilisateur a refusé. N'insiste pas." });
++});
++
++test('une confirmation qui plante ou répond autre chose que true vaut refus', async () => {
++  for (const impl of [async () => { throw new Error('boom'); }, async () => 'oui', async () => 1, async () => undefined]) {
++    const { broker, log } = makeBroker({ approve: impl });
++    const res = await broker.request({ tool: 'lvl2', args: { text: 'a' } }, { source: 'live' });
++    assert.equal(res.status, 'declined');
++    assert.equal(log.ran.length, 0);
++  }
++});
++
++test('la confirmation reçoit l\'aperçu exact et un signal d\'annulation', async () => {
++  const { broker, log } = makeBroker();
++  await broker.request({ tool: 'lvl2', args: { text: 'texte exact' } }, { source: 'live' });
++  const req = log.approvals[0];
++  assert.equal(req.preview, 'texte exact');
++  assert.equal(req.tool, 'lvl2');
++  assert.equal(req.level, 2);
++  assert.equal(typeof req.signal.aborted, 'boolean');
++});
++
++test('une seule confirmation à la fois', async () => {
++  let release;
++  const gate = new Promise((r) => { release = r; });
++  const { broker, log } = makeBroker({ approve: async () => { await gate; return true; } });
++  const first = broker.request({ tool: 'lvl2', args: { text: 'un' } }, { source: 'live' });
++  await tick();
++  const second = await broker.request({ tool: 'lvl2', args: { text: 'deux' } }, { source: 'live' });
++  assert.equal(second.status, 'busy');
++  release();
++  assert.equal((await first).ok, true);
++  assert.equal(log.ran.length, 1);
++  assert.equal(log.approvals.length, 1);
++});
++
++test('une séquence de niveau 2 compte 3 actions au maximum', async () => {
++  const { broker, log, clock } = makeBroker();
++  for (let i = 0; i < 3; i += 1) {
++    assert.equal((await broker.request({ tool: 'lvl2', args: { text: `a${i}` } }, { source: 'live' })).ok, true);
++  }
++  const fourth = await broker.request({ tool: 'lvl2', args: { text: 'a3' } }, { source: 'live' });
++  assert.equal(fourth.ok, false);
++  assert.match(fourth.error, /limitée à 3/);
++  assert.equal(log.approvals.length, 3, 'pas de quatrième boîte de dialogue');
++  assert.equal(log.ran.length, 3);
++
++  broker.newSequence();
++  assert.equal((await broker.request({ tool: 'lvl2', args: { text: 'b0' } }, { source: 'live' })).ok, true, 'nouvelle séquence');
++
++  for (let i = 0; i < 2; i += 1) await broker.request({ tool: 'lvl2', args: { text: `c${i}` } }, { source: 'live' });
++  assert.equal((await broker.request({ tool: 'lvl2', args: { text: 'x' } }, { source: 'live' })).ok, false);
++  clock.t += 61000;
++  assert.equal((await broker.request({ tool: 'lvl2', args: { text: 'y' } }, { source: 'live' })).ok, true, 'la séquence se réinitialise après une minute d\'inactivité');
++});
++
++test('niveau 1 : exécuté sans confirmation, notification visible, journal', async () => {
++  const { broker, log, journal } = makeBroker();
++  const res = await broker.request({ tool: 'lvl1', args: { n: 3 } }, { source: 'live' });
++  assert.equal(res.ok, true);
++  assert.equal(log.approvals.length, 0);
++  assert.deepEqual(log.notified.map((n) => [n.tool, n.summary]), [['lvl1', 'n=3']]);
++  assert.match(journal.tail()[0], /\| N1 \| lvl1 \| envoyé \| n=3 \| live$/);
++});
++
++test('une erreur de l\'outil est journalisée et renvoyée proprement', async () => {
++  const { broker, journal } = makeBroker({
++    tools: [{
++      name: 'boom', level: 1, parameters: { type: 'object', properties: {} },
++      run: async () => { throw new Error('PowerShell exit 1'); }
++    }]
++  });
++  const res = await broker.request({ tool: 'boom', args: {} }, { source: 'live' });
++  assert.equal(res.ok, false);
++  assert.equal(res.status, 'error');
++  assert.match(journal.tail()[0], /\| boom \| erreur \| PowerShell exit 1/);
++});
++
++test('forModel : « résultat non vérifié », aucun jeton ni empreinte, pas de données brutes', async () => {
++  const { broker, log } = makeBroker();
++  const res = await broker.request({ tool: 'lvl2', args: { text: 'abc' } }, { source: 'live' });
++  const reply = broker.forModel(res);
++  assert.deepEqual(reply, { typedChars: 3, ok: true, status: 'done', note: 'Action envoyée, résultat non vérifié.' });
++  assert.ok(!JSON.stringify(reply).includes(log.minted[0]));
++  assert.deepEqual(broker.forModel(null), { ok: false, error: 'Aucune réponse.' });
++});
++
++test('le journal ne contient jamais le texte saisi', async () => {
++  const { broker, journal } = makeBroker();
++  const secret = 'AIzaSyA1234567890abcdefghijklmnopq mon mot de passe';
++  await broker.request({ tool: 'lvl2', args: { text: secret.slice(0, 50) } }, { source: 'live' });
++  const all = journal.tail().join('\n');
++  assert.ok(!all.includes('AIzaSy'));
++  assert.ok(!all.includes('mot de passe'));
++  assert.match(all, /50 car\./);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Critère 3 : arrêt d'urgence                                                */
++/* ------------------------------------------------------------------------ */
++
++function backgroundTool(state) {
++  return {
++    name: 'long', level: 1, background: true,
++    parameters: { type: 'object', properties: {} },
++    describe: () => ({ summary: 'tâche longue' }),
++    run: (args, ctx) => new Promise((resolve, reject) => {
++      state.signal = ctx.signal;
++      state.finish = (v) => resolve(v);
++      ctx.signal.addEventListener('abort', () => { state.aborted = true; reject(new Error('annulée')); });
++    })
++  };
++}
++
++test('tâche de fond : rend tout de suite un identifiant, annonce la fin une seule fois', async () => {
++  const state = {};
++  const { broker, log, journal } = makeBroker({ tools: [backgroundTool(state)] });
++  const res = await broker.request({ tool: 'long', args: {} }, { source: 'live' });
++  assert.equal(res.status, 'started');
++  assert.match(res.taskId, /^t\d+$/);
++  assert.equal(broker.status().running.length, 1);
++  assert.equal(log.tasksDone.length, 0);
++  state.finish({ ok: true });
++  await tick(); await tick();
++  assert.equal(log.tasksDone.length, 1);
++  assert.equal(log.tasksDone[0].ok, true);
++  assert.equal(broker.status().running.length, 0);
++  assert.match(journal.tail().join('\n'), /terminé/);
++});
++
++test('critère 3 : l\'arrêt coupe les tâches en cours, sans message de fin', async () => {
++  const state = {};
++  const { broker, log, journal } = makeBroker({ tools: [backgroundTool(state)] });
++  await broker.request({ tool: 'long', args: {} }, { source: 'live' });
++  const res = broker.stopAll('arrêt demandé (raccourci)');
++  assert.equal(res.tasks, 1);
++  assert.equal(state.aborted, true, 'le signal d\'annulation est déclenché');
++  await tick(); await tick();
++  assert.equal(log.tasksDone.length, 0, 'aucune annonce de fin pour une tâche coupée');
++  assert.equal(broker.status().running.length, 0);
++  assert.match(journal.tail().join('\n'), /ARRÊT .*1 tâche\(s\)/);
++});
++
++test('critère 3 : l\'arrêt coupe les partages d\'écran (coupures enregistrées)', () => {
++  const { broker, journal } = makeBroker();
++  const calls = [];
++  const off = broker.onStop(() => calls.push('partage coupé'));
++  broker.onStop(() => { throw new Error('une coupure en échec ne bloque pas les autres'); });
++  broker.onStop(() => calls.push('capture éteinte'));
++  const res = broker.stopAll('arrêt demandé (raccourci)');
++  assert.deepEqual(calls, ['partage coupé', 'capture éteinte']);
++  assert.equal(res.hooks, 2);
++  assert.match(journal.tail().at(-1), /ARRÊT/);
++  off();
++  calls.length = 0;
++  broker.stopAll('x');
++  assert.deepEqual(calls, ['capture éteinte']);
++});
++
++test('critère 3 : l\'arrêt pendant une confirmation annule la boîte et rien ne s\'exécute', async () => {
++  let signalSeen;
++  let resolveApproval;
++  const { broker, log, journal } = makeBroker({
++    approve: (req) => new Promise((resolve) => { signalSeen = req.signal; resolveApproval = resolve; })
++  });
++  const pending = broker.request({ tool: 'lvl2', args: { text: 'a' } }, { source: 'live' });
++  await tick();
++  assert.equal(broker.status().pendingApproval, true);
++  broker.stopAll('arrêt demandé (raccourci)');
++  assert.equal(signalSeen.aborted, true, 'la boîte de dialogue reçoit l\'ordre de se fermer');
++  resolveApproval(true); // l'utilisateur avait cliqué « Autoriser » juste avant l'arrêt
++  const res = await pending;
++  assert.equal(res.status, 'stopped');
++  assert.equal(log.ran.length, 0, 'un accord arrivé après l\'arrêt ne déclenche rien');
++  assert.equal(log.minted.length, 0);
++  assert.match(journal.tail().join('\n'), /arrêt pendant la confirmation/);
++});
++
++test('critère 3 : l\'arrêt révoque les jetons déjà créés et remet la séquence à zéro', async () => {
++  const { broker, log, store } = makeBroker();
++  const { token } = store.mint('lvl2', { text: 'a' });
++  const res = broker.stopAll('x');
++  assert.equal(res.revokedTokens, 1);
++  assert.equal((await broker.invoke({ tool: 'lvl2', args: { text: 'a' }, token })).ok, false);
++  assert.equal(log.ran.length, 0);
++
++  for (let i = 0; i < 3; i += 1) await broker.request({ tool: 'lvl2', args: { text: `a${i}` } }, { source: 'live' });
++  broker.stopAll('x');
++  assert.equal((await broker.request({ tool: 'lvl2', args: { text: 'après arrêt' } }, { source: 'live' })).ok, true);
++});
++
++test('critère 3 : un outil lent en cours d\'exécution quand l\'arrêt tombe ne renvoie pas de succès', async () => {
++  let finish;
++  const slow = {
++    name: 'slow', level: 1, parameters: { type: 'object', properties: {} },
++    run: () => new Promise((resolve) => { finish = resolve; })
++  };
++  const { broker, journal } = makeBroker({ tools: [slow] });
++  const pending = broker.request({ tool: 'slow', args: {} }, { source: 'live' });
++  await tick();
++  broker.stopAll('x');
++  finish({ ok: true });
++  const res = await pending;
++  assert.equal(res.status, 'stopped');
++  assert.match(journal.tail().join('\n'), /slow \| arrêté/);
++});
++
++/* ------------------------------------------------------------------------ */
++/* Outils par défaut                                                          */
++/* ------------------------------------------------------------------------ */
++
++function makeRealTools({ approve = true, sleepImpl } = {}) {
++  const calls = { typed: [], opened: [], analyzed: [] };
++  const typeText = { typeIntoActiveField: async (text, opts) => { calls.typed.push({ text, opts }); return { ok: true, typedChars: text.length, pressEnter: false }; } };
++  const screenVision = {
++    analyzeCurrentScreen: async (args) => {
++      calls.analyzed.push(args);
++      return { ok: true, text: 'Un navigateur est ouvert.', width: 1280, height: 720, bytes: 90000, image: 'SECRETBASE64'.repeat(20) };
++    }
++  };
++  const shell = { openExternal: async (href) => { calls.opened.push(href); } };
++  const tools = createDefaultTools({
++    typeText, screenVision, gemini: { name: 'gemini' }, shell, getState: () => ({ geminiApiKey: 'k' }),
++    sleep: sleepImpl || (async () => {})
++  });
++  const ctx = makeBroker({ tools, approve });
++  return { ...ctx, calls, tools };
++}
++
++test('type_text : confirmation, puis collage sans Entrée', async () => {
++  const { broker, calls, log } = makeRealTools();
++  const res = await broker.request({ tool: 'type_text', args: { text: 'Bonjour à tous' } }, { source: 'live' });
++  assert.equal(res.ok, true);
++  assert.deepEqual(calls.typed, [{ text: 'Bonjour à tous', opts: { pressEnter: false } }]);
++  assert.match(log.approvals[0].preview, /Bonjour à tous/);
++  assert.match(log.approvals[0].note, /Entrée/);
++  const refused = await broker.request({ tool: 'type_text', args: { text: 'x', pressEnter: true } }, { source: 'live' });
++  assert.equal(refused.ok, false);
++  assert.equal(calls.typed.length, 1);
++  assert.equal((await broker.request({ tool: 'type_text', args: { text: '   ' } }, { source: 'live' })).ok, false);
++  assert.equal((await broker.request({ tool: 'type_text', args: { text: 'a'.repeat(5001) } }, { source: 'live' })).ok, false);
++});
++
++test('type_text : un arrêt pendant le délai de mise au point annule la saisie', async () => {
++  let release;
++  const gate = new Promise((r) => { release = r; });
++  const { broker, calls } = makeRealTools({ sleepImpl: () => gate });
++  const pending = broker.request({ tool: 'type_text', args: { text: 'a' } }, { source: 'live' });
++  await tick(); await tick();
++  broker.stopAll('x');
++  release();
++  const res = await pending;
++  assert.equal(res.ok, false);
++  assert.equal(calls.typed.length, 0, 'rien n\'a été collé');
++});
++
++test('see_screen : niveau 2, la réponse au modèle ne contient que le texte, jamais l\'image', async () => {
++  const { broker, calls, journal, log } = makeRealTools();
++  const res = await broker.request({ tool: 'see_screen', args: { question: 'Que vois-tu ?' } }, { source: 'live' });
++  assert.equal(res.ok, true);
++  assert.equal(log.approvals.length, 1, 'une capture demande un clic');
++  assert.equal(calls.analyzed[0].prompt, 'Que vois-tu ?');
++  const reply = broker.forModel(res);
++  assert.deepEqual(reply, { text: 'Un navigateur est ouvert.', ok: true, status: 'done' });
++  assert.ok(!JSON.stringify(reply).includes('SECRETBASE64'));
++  assert.ok(!journal.tail().join('\n').includes('SECRETBASE64'));
++  assert.match(journal.tail().join('\n'), /see_screen \| ok \| capture, question de 13 caractères/);
++  assert.equal((await broker.request({ tool: 'see_screen', args: { question: 'q'.repeat(301) } }, { source: 'live' })).ok, false);
++});
++
++test('open_url : seules les adresses http(s) publiques, domaine affiché et journalisé', async () => {
++  const { broker, calls, journal, log } = makeRealTools();
++  const ok = await broker.request({ tool: 'open_url', args: { url: 'https://example.com/page?q=1' } }, { source: 'ui' });
++  assert.equal(ok.ok, true);
++  assert.deepEqual(calls.opened, ['https://example.com/page?q=1']);
++  assert.equal(log.approvals.length, 0);
++  assert.deepEqual(log.notified.map((n) => n.summary), ['ouvre example.com']);
++  assert.match(journal.tail().join('\n'), /open_url \| envoyé \| ouvre example\.com/);
++
++  for (const bad of ['javascript:alert(1)', 'file:///C:/Windows/win.ini', 'ftp://example.com/x', 'ms-msdt:/id', 'https://user:pass@example.com/', 'pas une adresse', '']) {
++    const res = await broker.request({ tool: 'open_url', args: { url: bad } }, { source: 'ui' });
++    assert.equal(res.ok, false, `refusée : ${bad}`);
++  }
++  assert.equal(calls.opened.length, 1);
++});
++
++test('open_url : les adresses locales ne sont ouvertes que par l\'interface, pas par le modèle', async () => {
++  const { broker, calls } = makeRealTools();
++  for (const local of ['http://127.0.0.1:3000/', 'http://localhost:3000/api/auto-key', 'http://[::1]/', 'http://192.168.1.1/', 'http://10.0.0.5/', 'http://2130706433/', 'http://169.254.169.254/latest/meta-data/']) {
++    assert.equal((await broker.request({ tool: 'open_url', args: { url: local } }, { source: 'live' })).ok, false, `modèle : ${local}`);
++    assert.equal((await broker.request({ tool: 'open_url', args: { url: local } }, { source: 'ipc' })).ok, false, `ipc : ${local}`);
++  }
++  assert.equal(calls.opened.length, 0);
++  assert.equal((await broker.request({ tool: 'open_url', args: { url: 'http://127.0.0.1:3000/' } }, { source: 'ui' })).ok, true, 'le bouton « ouvrir le tableau de bord » reste possible');
++  assert.deepEqual(calls.opened, ['http://127.0.0.1:3000/']);
++  assert.equal(isLocalHost('example.com'), false);
++  assert.equal(isLocalHost('172.32.0.1'), false);
++  assert.equal(isLocalHost('172.16.0.1'), true);
++  assert.equal(parseOpenUrl('https://exämple.com/').url.hostname, 'xn--exmple-cua.com', 'le domaine affiché est la forme punycode');
++});
++
++/* ------------------------------------------------------------------------ */
++/* Branchement dans l'application (contrôles sur le code source)             */
++/* ------------------------------------------------------------------------ */
++
++const DESKTOP = path.join(__dirname, '..');
++const read = (rel) => fs.readFileSync(path.join(DESKTOP, rel), 'utf8');
++
++test('main.js : le modèle n\'a aucun autre canal que le broker', () => {
++  const main = read('main.js');
++  assert.ok(!/typingGuard|createTypingGuard/.test(main), 'ancienne garde de saisie retirée');
++  assert.equal((main.match(/typeText\.typeIntoActiveField\(/g) || []).length, 0);
++  assert.equal((main.match(/shell\.openExternal\(/g) || []).length, 0, 'openExternal ne passe plus que par open_url');
++  assert.equal((main.match(/screenVision\.(analyzeCurrentScreen|capturePrimaryScreen)\(/g) || []).length, 1, 'une seule capture directe : le chemin « includeScreen » explicite');
++  assert.match(main, /broker\.isModelTool\(liveEvent\.name\)/);
++  assert.ok(!/liveEvent\.name === 'type_text'|liveEvent\.name === 'see_screen'/.test(main), 'plus d\'aiguillage direct dans le gestionnaire Live');
++});
++
++test('main.js : tools:invoke ignore tout jeton venu de l\'interface', () => {
++  const main = read('main.js');
++  const block = main.slice(main.indexOf("ipcMain.handle('tools:invoke'"), main.indexOf("ipcMain.handle('tools:stop'"));
++  assert.ok(block.includes('broker.request('));
++  assert.ok(!/token/i.test(block), 'le gestionnaire ne lit aucun jeton');
++  assert.ok(!/broker\.invoke\(/.test(main), 'main.js n\'appelle jamais l\'exécuteur strict directement');
++});
++
++test('main.js : raccourci d\'arrêt global, entrée de menu visible, coupure de la capture', () => {
++  const main = read('main.js');
++  assert.match(main, /SHORTCUT_STOP = 'CommandOrControl\+Shift\+X'/);
++  assert.match(main, /register\(SHORTCUT_STOP, \(\) => emergencyStop\('raccourci'\), 'stop'\)/);
++  assert.match(main, /label: 'Arrêt d’urgence'/);
++  assert.match(main, /broker\.onStop\(\(\) => \{\s*const res = screenVision\.setEnabled\(false\)/);
++  assert.match(main, /ipcMain\.handle\('tools:stop'/);
++  assert.match(read('preload.js'), /'broker:event'/);
++});
++
++test('screen:capture ne renvoie plus d\'image à l\'interface', () => {
++  const main = read('main.js');
++  const block = main.slice(main.indexOf("ipcMain.handle('screen:capture'"), main.indexOf("ipcMain.handle('screen:analyze'"));
++  assert.match(block, /ok: false/);
++  assert.ok(!/capturePrimaryScreen/.test(block));
++});
++
++test('live.js : chaque outil déclaré au modèle existe dans le broker, avec le même schéma', () => {
++  const { buildSetup } = require(path.join(DESKTOP, 'live.js'));
++  const declarations = buildSetup({ model: 'm', voice: 'v', instruction: 'i' }).tools.flatMap((t) => t.functionDeclarations || []);
++  const { tools } = makeRealTools();
++  const byName = new Map(tools.map((t) => [t.name, t]));
++  for (const decl of declarations) {
++    if (decl.name === 'set_emotion') continue; // animation de l'avatar : aucune action sur l'ordinateur
++    const def = byName.get(decl.name);
++    assert.ok(def && def.exposeToModel, `${decl.name} doit être un outil du broker exposé au modèle`);
++    assert.deepEqual(decl.parameters, toGeminiParameters(def.parameters), `schéma de ${decl.name}`);
++    assert.equal(decl.description, def.description, `description de ${decl.name}`);
++  }
++  for (const def of tools.filter((t) => t.exposeToModel)) {
++    assert.ok(declarations.some((d) => d.name === def.name), `${def.name} est exposé mais non déclaré`);
++  }
++  assert.ok(!declarations.some((d) => d.name === 'open_url'), 'open_url n\'est pas encore proposé au modèle');
++});
